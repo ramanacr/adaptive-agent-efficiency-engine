@@ -12,7 +12,7 @@ pub const TOKEN_VAR: &str = "AAES_HOOK_TOKEN";
 pub const MATCHER: &str = "Read|Grep|Bash|PowerShell";
 /// [`MATCHER`] plus every MCP tool, used only when `config.json` turns MCP shaping (or its
 /// shadow mode) on, so MCP calls pay no hook cost otherwise.
-pub const MATCHER_WITH_MCP: &str = "Read|Grep|Bash|PowerShell|mcp__.*";
+pub const MATCHER_WITH_MCP: &str = "^(Read|Grep|Bash|PowerShell|mcp__.*)$";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {

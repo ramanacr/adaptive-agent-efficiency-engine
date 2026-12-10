@@ -86,7 +86,7 @@ function New-AaesSettings([string]$Name, [string]$Mode, [string]$Config) {
   New-Item -ItemType Directory -Force $env:AAES_HOME | Out-Null
   $Config | Set-Content "$env:AAES_HOME/config.json"
   & $aaes init --mode $Mode --port 47841 --settings "$W/$Name.settings.json"
-  # Must show the matcher "Read|Grep|Bash|PowerShell|mcp__.*":
+  # Must show the matcher "^(Read|Grep|Bash|PowerShell|mcp__.*)$":
   Select-String -Path "$W/$Name.settings.json" -Pattern 'mcp__'
 }
 New-AaesSettings 'aaes-on'     'command' '{"mcp_shaping": true}'
@@ -147,6 +147,20 @@ Record:
 - For `aaes-on`: the answer starts with `[aaes] Large MCP result (JSON`. `$W/aaes-on.aaes-home/sessions/*/events.jsonl` has `"kind":"mcp","action":"shaped"`, and `aaes logs --errors` (with that `AAES_HOME`) shows nothing.
 
 Pass: at least one key replaces the output in both the main thread and the sub-agent, and AAES's own run delivers its header in both.
+
+Matcher check. `aaes init` writes the anchored regex `^(Read|Grep|Bash|PowerShell|mcp__.*)$`. Confirm it routes exactly those tools: register the observing probe under that matcher, run one prompt that uses several built-in tools and one MCP tool, then list the tools that reached the hook.
+
+```powershell
+$cmd = "`"$probe`" cmd --log `"$W/matcher.probe.jsonl`""
+@{ hooks = @{ PostToolUse = @(@{ matcher = '^(Read|Grep|Bash|PowerShell|mcp__.*)$'; hooks = @(@{ type = 'command'; command = $cmd; timeout = 10 }) }) } } |
+  ConvertTo-Json -Depth 6 | Set-Content "$W/matcher.settings.json"
+claude -p 'Read the file README.md, list the files with Glob "*.md", run the shell command "echo hi", search for "MCP" with Grep, then call mcp__probe__small. Reply "done".' `
+  --model haiku --max-turns 15 --setting-sources project,local --settings "$W/matcher.settings.json" `
+  --strict-mcp-config --mcp-config "$W/mcp.json" --allowedTools Read Glob Grep Bash mcp__probe
+Get-Content "$W/matcher.probe.jsonl" | ForEach-Object { ($_ | ConvertFrom-Json).tool } | Sort-Object -Unique
+```
+
+Pass: the list has `Read`, `Grep`, `Bash` and `mcp__probe__small`, and not `Glob`. If `Read` or `Bash` is missing, Claude Code does not take the anchored form, and `install.rs` must switch to a second matcher entry for `mcp__.*`.
 
 Then:
 

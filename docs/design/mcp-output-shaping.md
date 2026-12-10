@@ -36,7 +36,9 @@ A result is shaped only if **all** of these hold:
 4. Every content block is a text block. Any image, audio, resource or unknown block makes the
    whole result pass through, as does text with NUL bytes.
 5. It is large: at least `mcp_threshold_tokens` (default 3000) estimated tokens.
-6. Shaping saves at least `mcp_min_saving` (30%). Otherwise it passes through as `no_gain`.
+6. Shaping saves at least `mcp_min_saving` (30%), measured on the whole `tool_response`, so
+   fields copied unchanged such as `structuredContent` count. Otherwise it passes through as
+   `no_gain`. Event byte counts are whole-response sizes too.
 7. The full original was stored under a new handle. If the store fails, nothing is cut.
 
 A string `tool_response` that is itself a serialized result (a JSON array of MCP content blocks,
@@ -102,7 +104,9 @@ and `--tail` work as for search results. A minified one-line JSON result is one 
 - **Routing.** `aaes init` adds `mcp__.*` to the PostToolUse matcher only when `config.json`
   turns MCP shaping on (globally or in a repo override) or puts `mcp` in shadow mode. Otherwise
   the matcher is unchanged and MCP calls pay no hook cost. After changing the option, run
-  `aaes init` again.
+  `aaes init` again. With `.*` the matcher is a regex, so it is anchored,
+  `^(Read|Grep|Bash|PowerShell|mcp__.*)$`: unanchored, it could also catch tools such as
+  `BashOutput`.
 - **Off means unchanged.** With the option off, the hook returns `{}` for MCP tools and records
   nothing, exactly as before. Read/Grep/Bash/PowerShell handling does not change in any mode.
 - **Output key.** The hook returns the replacement in both `updatedMCPToolOutput` (the field
@@ -126,6 +130,10 @@ Configuration (`config.json`; every key is also accepted in a repo override):
 | `mcp_target_tokens` | 1500 | tighten JSON limits until under this size |
 | `mcp_max_array_items` | 20 | first-pass array items |
 | `mcp_max_string_bytes` | 600 | first-pass string bytes |
+| `mcp_max_object_keys` | 50 | first-pass object keys |
+| `mcp_max_depth` | 8 | first-pass nesting levels |
+| `mcp_min_saving` | 0.3 | minimum saving (0–0.9), measured on the whole `tool_response` |
+| `mcp_text_head_bytes` | 3600 | verbatim head of long text |
 
 ## 7. Live checks still needed (pinned Claude Code version)
 
@@ -135,7 +143,9 @@ and a hook probe: `docs/spikes/M3-mcp-live-checks.md`.
 
 - **L1, replacement.** With matcher `mcp__.*`: does `PostToolUse` fire for MCP tools, and does
   `updatedMCPToolOutput`, `updatedToolOutput` or both replace what the model sees? In the main
-  thread **and inside a sub-agent**. Marker method of the M1 spike.
+  thread **and inside a sub-agent**. Marker method of the M1 spike. Also confirm that the anchored
+  matcher still routes `Read`, `Grep` and `Bash` and no other built-in tool (the probe log lists
+  every tool that reached the hook).
 - **L2, payload shape.** In what shape does an MCP result reach the hook's `tool_response`
   (string, content-block array, `CallToolResult` object)? Record it in
   `tests/contract/payloads.json` with the observed version, replacing the synthetic `mcp_*` cases.

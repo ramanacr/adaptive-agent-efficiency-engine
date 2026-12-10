@@ -103,6 +103,25 @@ pub struct McpShape {
     pub stats: PruneStats,
     /// JSON tightening passes (1 = the first limits were enough; 0 for text).
     pub passes: usize,
+    /// Size of the whole original `tool_response` (a string's length, else its JSON), including
+    /// fields left untouched such as `structuredContent`.
+    pub orig_bytes: usize,
+    /// Size of the whole `replacement`, measured the same way.
+    pub new_bytes: usize,
+}
+
+/// Size of a whole `tool_response`: a string's length, otherwise its serialized JSON.
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.len(),
+        other => other.to_string().len(),
+    }
+}
+
+/// The replacement as a whole must still save `mcp_min_saving`: fields that are copied
+/// unchanged (`structuredContent`, `_meta`) count too.
+fn gains(cfg: &ShapeConfig, orig_bytes: usize, new_bytes: usize) -> bool {
+    new_bytes as f64 <= orig_bytes as f64 * (1.0 - cfg.mcp_min_saving)
 }
 
 /// The server part of an MCP tool name: `mcp__<server>__<tool>` → `<server>`. Plugin servers
@@ -126,10 +145,7 @@ enum Container {
 /// The result's text: all content blocks must be text blocks; they are joined with newlines.
 /// The error carries the size of what was seen, for the event log.
 fn result_text(resp: &Value) -> Result<(Container, String, usize), (McpSkip, usize)> {
-    let size = |v: &Value| match v {
-        Value::String(s) => s.len(),
-        other => other.to_string().len(),
-    };
+    let size = value_bytes;
     let (container, blocks) = match resp {
         Value::String(s) => return Ok((Container::Str, s.clone(), 1)),
         Value::Array(a) => (Container::Blocks, a),
@@ -197,6 +213,11 @@ pub fn shape_response(
     if let Some(inner) = resp.as_str().and_then(serialized_result) {
         let mut shaped = shape_response(&inner, cfg, handle)?;
         shaped.replacement = Value::String(shaped.replacement.to_string());
+        shaped.orig_bytes = value_bytes(resp);
+        shaped.new_bytes = value_bytes(&shaped.replacement);
+        if !gains(cfg, shaped.orig_bytes, shaped.new_bytes) {
+            return Err((McpSkip::NoGain, shaped.orig_bytes));
+        }
         return Ok(shaped);
     }
     let (container, raw, blocks) = result_text(resp)?;
@@ -233,6 +254,11 @@ pub fn shape_response(
             r
         }
     };
+    let orig_bytes = value_bytes(resp);
+    let new_bytes = value_bytes(&replacement);
+    if !gains(cfg, orig_bytes, new_bytes) {
+        return Err((McpSkip::NoGain, orig_bytes));
+    }
     Ok(McpShape {
         replacement,
         raw,
@@ -242,6 +268,8 @@ pub fn shape_response(
         raw_tokens,
         stats,
         passes,
+        orig_bytes,
+        new_bytes,
     })
 }
 
@@ -347,8 +375,13 @@ fn shape_dominant_string(
     handle: &str,
 ) -> Option<(Value, Vec<Seg>, PruneStats)> {
     let (path, len) = longest_string(v)?;
-    if len * 2 < raw_bytes || len <= cfg.mcp_text_head_bytes {
+    // Short enough to survive the string limit: the ordinary pruning keeps it whole.
+    if len * 2 < raw_bytes || len <= cfg.mcp_max_string_bytes.max(16) {
         return None;
+    }
+    // Fits in the text head: keep it verbatim and exempt it from cuts.
+    if len <= cfg.mcp_text_head_bytes {
+        return Some((v.clone(), path, PruneStats::default()));
     }
     let mut out = v.clone();
     let slot = get_mut(&mut out, &path)?;
@@ -829,6 +862,55 @@ mod tests {
             "assistant"
         );
         assert_eq!(s.replacement["content"][0]["text"], json!(s.text));
+    }
+
+    #[test]
+    fn untouched_structured_content_counts_against_the_saving() {
+        let raw = symbols(150);
+        // A large `structuredContent` is copied unchanged: the whole replacement saves nothing.
+        let big = json!({
+            "content": [{ "type": "text", "text": raw }],
+            "structuredContent": { "x": "y".repeat(raw.len() * 4) }
+        });
+        let (skip, bytes) = shape_response(&big, &cfg(), H).unwrap_err();
+        assert_eq!(skip, McpSkip::NoGain);
+        assert_eq!(bytes, big.to_string().len());
+
+        // A small one: shaped, and the byte counts cover the whole response.
+        let small = json!({
+            "content": [{ "type": "text", "text": raw }],
+            "structuredContent": { "count": 150 }
+        });
+        let s = shape_response(&small, &cfg(), H).unwrap();
+        assert_eq!(
+            s.replacement["structuredContent"],
+            small["structuredContent"]
+        );
+        assert_eq!(s.orig_bytes, small.to_string().len());
+        assert_eq!(s.new_bytes, s.replacement.to_string().len());
+        assert!(s.new_bytes < s.orig_bytes / 2);
+    }
+
+    #[test]
+    fn mid_size_dominant_string_is_kept_whole_with_a_low_threshold() {
+        // 2 KB of text: above the 600-byte string limit, below the 3600-byte text head.
+        let doc = "word ".repeat(400);
+        let raw = serde_json::to_string(&json!({
+            "doc": doc,
+            "items": (0..40).map(|i| format!("item_{i:03}")).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let low = ShapeConfig {
+            mcp_threshold_tokens: 300,
+            mcp_target_tokens: 100,
+            mcp_min_saving: 0.0,
+            ..cfg()
+        };
+        let s = shape_response(&blocks(&raw), &low, H).unwrap();
+        let v = body(&s.text);
+        assert_eq!(v["doc"], json!(doc), "not cut to the string limit");
+        assert_eq!(s.stats.strings_cut, 0);
+        assert!(v["items"].as_array().unwrap().len() < 40);
     }
 
     #[test]

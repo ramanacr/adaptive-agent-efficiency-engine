@@ -809,7 +809,7 @@ fn mcp(c: &Ctx, session: &str, input: &Value) -> Value {
     });
     if shadow {
         // Nothing is stored: the agent gets the whole result.
-        c.log_shadow("mcp", s.raw.len(), s.text.len(), None, detail);
+        c.log_shadow("mcp", s.orig_bytes, s.new_bytes, None, detail);
         return json!({});
     }
     if let Err(e) = store::save(&c.rt.home, session, &handle, &s.raw) {
@@ -823,8 +823,8 @@ fn mcp(c: &Ctx, session: &str, input: &Value) -> Value {
             "mcp",
             Action::PassThrough,
             "store_failed",
-            s.raw.len(),
-            s.raw.len(),
+            s.orig_bytes,
+            s.orig_bytes,
             None,
             false,
             detail,
@@ -835,8 +835,8 @@ fn mcp(c: &Ctx, session: &str, input: &Value) -> Value {
         "mcp",
         Action::Shaped,
         s.format.as_str(),
-        s.raw.len(),
-        s.text.len(),
+        s.orig_bytes,
+        s.new_bytes,
         None,
         false,
         detail,

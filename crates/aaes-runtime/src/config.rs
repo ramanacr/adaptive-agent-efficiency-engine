@@ -168,6 +168,21 @@ fn apply_shape(s: &mut ShapeConfig, v: &Value) {
     if let Some(x) = u("mcp_max_string_bytes") {
         s.mcp_max_string_bytes = (x as usize).max(16);
     }
+    if let Some(x) = u("mcp_max_object_keys") {
+        s.mcp_max_object_keys = (x as usize).max(1);
+    }
+    if let Some(x) = u("mcp_max_depth") {
+        s.mcp_max_depth = (x as usize).max(1);
+    }
+    if let Some(x) = v["mcp_min_saving"]
+        .as_f64()
+        .filter(|x| (0.0..=0.9).contains(x))
+    {
+        s.mcp_min_saving = x;
+    }
+    if let Some(x) = u("mcp_text_head_bytes") {
+        s.mcp_text_head_bytes = (x as usize).max(200);
+    }
 }
 
 fn parse_shadow(v: &Value) -> Option<Vec<String>> {
@@ -355,6 +370,26 @@ mod tests {
         assert_eq!(
             Config::from_value(&json!({ "mcp_shaping": "yes" })).mcp_shaping,
             McpShaping::Off
+        );
+
+        // Every MCP limit is configurable; out-of-range values are clamped or ignored.
+        let t = Config::from_value(&json!({
+            "mcp_max_object_keys": 12,
+            "mcp_max_depth": 0,
+            "mcp_min_saving": 0.5,
+            "mcp_text_head_bytes": 10,
+        }))
+        .shape;
+        assert_eq!(t.mcp_max_object_keys, 12);
+        assert_eq!(t.mcp_max_depth, 1);
+        assert_eq!(t.mcp_min_saving, 0.5);
+        assert_eq!(t.mcp_text_head_bytes, 200);
+        let d = ShapeConfig::default();
+        assert_eq!(
+            Config::from_value(&json!({ "mcp_min_saving": 1.5 }))
+                .shape
+                .mcp_min_saving,
+            d.mcp_min_saving
         );
 
         // Shadow mode or a repo override alone also needs the hook.

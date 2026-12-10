@@ -302,6 +302,10 @@ Put an optional `config.json` in the data folder. Missing keys keep their defaul
 | `mcp_target_tokens` | 1500 | Tighten JSON limits until a shaped MCP result is under this size |
 | `mcp_max_array_items` | 20 | Array items kept in the first JSON pass |
 | `mcp_max_string_bytes` | 600 | String bytes kept in the first JSON pass |
+| `mcp_max_object_keys` | 50 | Object keys kept in the first JSON pass |
+| `mcp_max_depth` | 8 | Nesting levels kept in the first JSON pass |
+| `mcp_min_saving` | 0.3 | Pass an MCP result through unless shaping saves this share (0–0.9) |
+| `mcp_text_head_bytes` | 3600 | Verbatim head of long MCP text |
 | `read_threshold_tokens` | 2000 | Shape whole-file reads above this size (when `read_shaping` is on) |
 | `head_lines` | 40 | Verbatim lines at the start of a shaped read |
 | `search_threshold_tokens` | 1500 | Shape search results above this size |
