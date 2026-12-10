@@ -1,4 +1,4 @@
-# Benchmark and Evaluation Protocol — AAES v2.0
+# Benchmark and Evaluation Protocol — AAES v2.1
 
 ## 0. Change log
 | Version | Date | Change |
@@ -23,6 +23,7 @@
 | 1.8 | 2026-11-24 | Tested a **larger-file corpus** (sqlglot, Python, source files up to 11,071 lines; 15 runs on pinned Sonnet 5.5, $3.09). Coverage **fails again: 0.0% in C, 6.5% in C-shadow**. Here the agent does use `Read` and `Grep`, so the v1.5 "Bash only" observation was corpus-specific, but every read is a chosen range and every search is small. File size does not reach the tool output. |
 | 1.9 | 2026-11-24 | Tested **build-system output** (clap in Rust, CsvHelper in .NET; 24 runs on pinned Sonnet 5.5, $3.05). The agent pipes **all 51** `cargo` and `dotnet` build or test calls through `tail` or `grep`, so about 2 KB of build output per run reaches it. Coverage fails on clap (14.9%) and passes on CsvHelper (54.5%) on only 31 KB of raw output. Four corpora now agree: Sonnet 5.5 limits its own tool output before AAES sees it. |
 | 2.0 | 2026-11-25 | Tested **package managers** (marked and ESLint with dependencies not installed, 16 runs, $3.04) and **long-running servers** (express, agent told to reproduce against a running HTTP server, 12 runs, $1.06). Both fail the coverage gate (15.8% and 0.0% in C). The agent ran `npm install` 6 times in 16 runs, all piped through `tail`, and ran each server inside one `Bash` call that starts it, sends `curl` requests and stops it. No result in either probe exceeds 10 KB. Six tool families on five corpora now agree. |
+| 2.1 | 2026-12-10 | Tested an **older and a smaller model** on the same 12 tasks (ESLint, sqlglot, clap): `claude-sonnet-5` (24 runs, $17.51) and `claude-haiku-5-5` (24 runs, $0.34), Claude Code 2.1.330. Sonnet 5 fails the coverage gate (25.8% C, 27.4% C-shadow); Haiku 5.5 reaches 36.1% in C but 10.9% in C-shadow on 50 KB of raw output, so its pass is not reliable. All three models pipe 91 to 100% of test and build calls. On the same agent version Sonnet 5 uses the `Read` and `Grep` tools and Sonnet 5.5 and Haiku 5.5 use `Bash`, so the model, not the agent version, sets the tool mix. Tool-mix figures now come from `bench/pilot/tool_mix.py`, which counts each tool call once; the build-system entry is corrected from 51 to 44 calls. |
 
 ## Questions to answer
 Q0 Where do tool-output tokens actually go today, by tool and command family? Q1 Does the sidecar reduce raw delivered tool tokens? Q2 Does that translate to provider-billed and net monetary savings? Q3 Does it preserve or improve coding task success? Q4 Does added latency/CPU/RAM negate benefits? Q5 Does it protect concurrent sessions (within the stated tier)? Q6 Does learning improve quality-adjusted efficiency over time? Q7 How much of the gain does a zero-engineering prompt-only approach already capture?
@@ -834,8 +835,9 @@ series `noisy55`. 24 runs, every row served by Sonnet 5.5 only, 23 successful, c
 | CsvHelper | C | 9 | 54.5% | 31,044 |
 | CsvHelper | C-shadow | 13 | 51.5% | 32,564 |
 
-**The agent filters build output as well.** All 51 `cargo` and `dotnet` build or test calls in the
-24 runs are filtered: most end in `2>&1 | tail -8` to `tail -30`, the rest in
+**The agent filters build output as well.** All 44 `cargo` and `dotnet` build or test calls in the
+24 runs are filtered (an earlier count of 51 included tool calls that the transcripts repeat;
+corrected in v2.1): most end in `2>&1 | tail -8` to `tail -30`, the rest in
 `| grep -E "FAILED|panicked|error"`. None is unfiltered. Build and test output that reaches the
 agent totals about 2 KB per run. The compile step, which writes hundreds of lines, never reaches
 it. The agent also runs long builds in the background and waits with `Monitor` (23 calls on clap).
@@ -893,8 +895,56 @@ runs used a background shell. Server-related output was 25 results and 33 KB in 
 **Conclusion.** Six tool families on five corpora now give the same answer: test runners
 (JavaScript), large source files (Python), build systems (Rust, .NET), package managers (npm) and
 HTTP servers. On Sonnet 5.5 with Claude Code 2.1.330 the agent limits its own tool output in every
-family before AAES sees it. On this stack AAES has no source for a measurable saving. Still
-untested: older or smaller models that may not filter their own output.
+family before AAES sees it. On this stack AAES has no source for a measurable saving. Older and
+smaller models were checked next (below).
+
+### Older and smaller models, checked (2026-12-10)
+
+Every probe since v1.6 used Sonnet 5.5, and every one found that the agent limits its own tool
+output. This probe asks whether that is the model. It ran the same 12 tasks on two other models:
+four ESLint (JavaScript, mocha), four sqlglot (Python, large files) and four clap (Rust, cargo).
+Arms C and C-shadow, one replication, discover prompts, read shaping on, Claude Code 2.1.330 for
+every row. Each series was served by its pinned model only.
+
+| Model | Series | Runs | Success | Cost | Byte coverage C / C-shadow | Raw shapeable bytes C / C-shadow |
+|---|---|---:|---:|---:|---|---|
+| `claude-sonnet-5` | `s5x` | 24 | 24 | $17.51 | 25.8% / 27.4% | 319,149 / 314,862 |
+| `claude-haiku-5-5` | `h55x` | 24 | 20 | $0.34 | 36.1% / 10.9% | 49,995 / 79,724 |
+
+Per corpus, Sonnet 5 passes on ESLint (46.5% / 75.4%) and fails on sqlglot (23.9% / 0.0%) and clap
+(13.0% / 31.7%). Haiku 5.5 failed both runs of `sqlglot-4caae634b` (which also failed both arms on
+Sonnet 5.5) and both runs of `sqlglot-d3a2eafd1`.
+
+How the agent used its tools, from `bench/pilot/tool_mix.py` (12 runs per arm, C / C-shadow):
+
+| Model | Tool calls | `Read` | `Grep` | `Bash` | Ranged reads | Results over 10 KB | Test/build calls filtered |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Sonnet 5 | 307 / 302 | 74 / 86 | 65 / 56 | 140 / 127 | 82% / 83% | 2 / 3 | 96% / 91% |
+| Haiku 5.5 | 164 / 126 | 11 / 6 | 0 / 3 | 126 / 97 | 45% / 83% | 1 / 1 | 97% / 100% |
+
+For comparison, Sonnet 5.5 on the same corpora made 0 `Read` calls on ESLint (series `s55`),
+reads were 67 to 80% ranged on sqlglot (`sql55`), and 100% of test and build calls were filtered
+in every Sonnet 5.5 series.
+
+**The model sets the tool mix.** The v1.6 entry could not tell whether the model or the agent
+version moved Sonnet 5.5 to `Bash`, because both changed together. Here the agent version is fixed:
+Sonnet 5 uses the `Read` and `Grep` tools, while Sonnet 5.5 and Haiku 5.5 work almost only through
+`Bash`. The tool mix follows the model.
+
+**Sonnet 5 gives AAES the most input, but not enough.** Because it reads and searches through the
+`Read` and `Grep` tools, more of its output reaches AAES in a form the shapers handle: 319 KB of
+raw shapeable bytes in arm C over 12 runs, of which AAES removed 52 KB. Coverage stays just under the gate in both arms. Most reads are still chosen
+ranges, and test and build output is still piped.
+
+**The Haiku 5.5 pass is not reliable.** Arm C passes, but C-shadow, which records the same
+decisions without changing the output, reaches only 10.9%. The volume is 50 KB across 12 runs, and
+only four results were shaped. Haiku 5.5 also pipes its test and build output.
+
+**Conclusion.** Three models on the current agent version filter their test and build output before
+AAES sees it. Sonnet 5 is the only one that reads through the `Read` tool often enough to give AAES
+real input, which is consistent with the replicated Sonnet 5 result (C 24.4% below C-shadow, on
+Claude Code 2.1.233). No tested model clears the coverage gate on these corpora with both arms in
+agreement, so a powered efficiency study is not justified on the current model line.
 
 ## Multi-session isolation torture suite
 Scope: the Standard tier is tested for **accidental** leakage via AAES interfaces. Hardened/High-assurance tiers are additionally tested against direct filesystem access by a hostile session (`06_THREAT_MODEL.md`).
