@@ -121,7 +121,8 @@ Configuration (`config.json`; every key is also accepted in a repo override):
 ## 7. Live checks still needed (pinned Claude Code version)
 
 The prototype is built from documentation and synthetic payloads only. Before the option can be
-recommended, run these on a pinned Claude Code (extend `scripts/contract-test.ps1`, as for M1):
+recommended, run these on a pinned Claude Code. Step-by-step runbook, with a synthetic MCP server
+and a hook probe: `docs/spikes/M3-mcp-live-checks.md`.
 
 - **L1, replacement.** With matcher `mcp__.*`: does `PostToolUse` fire for MCP tools, and does
   `updatedMCPToolOutput`, `updatedToolOutput` or both replace what the model sees? In the main
