@@ -6,7 +6,9 @@
 //! - **JSON** (the result text parses as an object or array): the structure is kept. Arrays keep
 //!   their first items, objects their first keys, strings their first bytes, and deep nesting is
 //!   summarised. Every cut is marked with [`MARK`] and states exact counts. If the result is still
-//!   over the target size, the limits are tightened and the pass repeated (deterministic).
+//!   over the target size, the limits are tightened and the pass repeated (deterministic). A
+//!   string that holds most of the result's bytes (Markdown or code wrapped in JSON) is shaped
+//!   like text instead of being cut to the string limit.
 //! - **Text**: the first lines verbatim, plus the Markdown headings of the omitted lines with
 //!   their line numbers in the full original.
 //!
@@ -160,12 +162,43 @@ fn result_text(resp: &Value) -> Result<(Container, String, usize), (McpSkip, usi
     Ok((container, text, blocks.len()))
 }
 
+/// A string `tool_response` that is itself a serialized result: an array of MCP content blocks
+/// or a `CallToolResult` object. A JSON tool answer that happens to be an array of objects with
+/// a `type` field is not one: every element must be a known content-block type.
+fn serialized_result(s: &str) -> Option<Value> {
+    let t = s.trim_start();
+    if !(t.starts_with('[') || t.starts_with('{')) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(s).ok()?;
+    const BLOCK_TYPES: &[&str] = &["text", "image", "audio", "resource", "resource_link"];
+    let is_block = |b: &Value| {
+        b["type"].as_str().is_some_and(|t| BLOCK_TYPES.contains(&t))
+            && (b["type"] != "text" || b["text"].is_string())
+    };
+    let ok = match &v {
+        Value::Array(a) => !a.is_empty() && a.iter().all(is_block),
+        Value::Object(m) => m
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().all(is_block)),
+        _ => false,
+    };
+    ok.then_some(v)
+}
+
 /// Shape an MCP `tool_response`, or say why it passes through (with its size in bytes).
 pub fn shape_response(
     resp: &Value,
     cfg: &ShapeConfig,
     handle: &str,
 ) -> Result<McpShape, (McpSkip, usize)> {
+    // A result serialized into a string: shape what it holds, return it serialized again.
+    if let Some(inner) = resp.as_str().and_then(serialized_result) {
+        let mut shaped = shape_response(&inner, cfg, handle)?;
+        shaped.replacement = Value::String(shaped.replacement.to_string());
+        return Ok(shaped);
+    }
     let (container, raw, blocks) = result_text(resp)?;
     let bytes = raw.len();
     let raw_tokens = cfg.est_tokens(bytes);
@@ -180,7 +213,7 @@ pub fn shape_response(
     }
     let (text, format, stats, passes) = match parse_json(&raw) {
         Some(v) => {
-            let (t, s, p) = shape_json(&v, raw_tokens, cfg, handle);
+            let (t, s, p) = shape_json(&v, bytes, raw_tokens, cfg, handle);
             (t, Format::Json, s, p)
         }
         None => {
@@ -260,18 +293,92 @@ impl Limits {
     }
 }
 
+/// One step of a path into a JSON value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seg {
+    Key(String),
+    Idx(usize),
+}
+
+/// Path and length of the longest string in `v`.
+fn longest_string(v: &Value) -> Option<(Vec<Seg>, usize)> {
+    fn walk(v: &Value, path: &mut Vec<Seg>, best: &mut Option<(Vec<Seg>, usize)>) {
+        match v {
+            Value::String(s) if best.as_ref().is_none_or(|(_, l)| s.len() > *l) => {
+                *best = Some((path.clone(), s.len()));
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    path.push(Seg::Idx(i));
+                    walk(x, path, best);
+                    path.pop();
+                }
+            }
+            Value::Object(m) => {
+                for (k, x) in m {
+                    path.push(Seg::Key(k.clone()));
+                    walk(x, path, best);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut best = None;
+    walk(v, &mut Vec::new(), &mut best);
+    best
+}
+
+fn get_mut<'a>(v: &'a mut Value, path: &[Seg]) -> Option<&'a mut Value> {
+    path.iter().try_fold(v, |cur, seg| match (seg, cur) {
+        (Seg::Key(k), Value::Object(m)) => m.get_mut(k),
+        (Seg::Idx(i), Value::Array(a)) => a.get_mut(*i),
+        _ => None,
+    })
+}
+
+/// A string that holds at least half of the result's bytes is the result's real content
+/// (Markdown or code wrapped in JSON). Cutting it to the string limit would leave the model a
+/// few hundred bytes, so it gets the text treatment instead: head plus heading outline.
+fn shape_dominant_string(
+    v: &Value,
+    raw_bytes: usize,
+    cfg: &ShapeConfig,
+    handle: &str,
+) -> Option<(Value, Vec<Seg>, PruneStats)> {
+    let (path, len) = longest_string(v)?;
+    if len * 2 < raw_bytes || len <= cfg.mcp_text_head_bytes {
+        return None;
+    }
+    let mut out = v.clone();
+    let slot = get_mut(&mut out, &path)?;
+    let text = slot.as_str()?.to_owned();
+    let h = head_outline(&text, cfg);
+    *slot = Value::String(format!(
+        "{MARK} Long text ({} lines): {}; line numbers below count within this text. Full original: `aaes show {handle}` (add --grep pattern).\n{}",
+        h.total_lines, h.shown, h.body
+    ));
+    Some((out, path, h.stats))
+}
+
 fn shape_json(
     v: &Value,
+    raw_bytes: usize,
     raw_tokens: usize,
     cfg: &ShapeConfig,
     handle: &str,
 ) -> (String, PruneStats, usize) {
+    let dominant = shape_dominant_string(v, raw_bytes, cfg, handle);
+    let (v, keep, text_stats) = match &dominant {
+        Some((d, path, st)) => (d, Some(path.as_slice()), *st),
+        None => (v, None, PruneStats::default()),
+    };
     let mut lim = Limits::first(cfg);
     let mut passes = 0;
-    let (body, stats) = loop {
+    let (body, mut stats) = loop {
         passes += 1;
         let mut st = PruneStats::default();
-        let pruned = prune(v, 0, &lim, &mut st);
+        let pruned = prune(v, 0, &lim, &mut st, &mut Vec::new(), keep);
         let body = serde_json::to_string(&pruned).unwrap_or_default();
         let next = lim.tighter();
         if cfg.est_tokens(body.len()) <= cfg.mcp_target_tokens
@@ -282,6 +389,8 @@ fn shape_json(
         }
         lim = next;
     };
+    stats.lines_omitted = text_stats.lines_omitted;
+    stats.bytes_cut += text_stats.bytes_cut;
     let text = format!(
         "{MARK} Large MCP result (JSON, ~{raw_tokens} tokens), shortened: arrays keep their first {} items, objects {} keys, strings {} bytes, nesting {} levels. Each cut is marked {MARK} with exact counts. Full original: `aaes show {handle}`.\n{body}",
         lim.items, lim.keys, lim.string, lim.depth
@@ -289,31 +398,50 @@ fn shape_json(
     (text, stats, passes)
 }
 
-fn prune(v: &Value, depth: usize, lim: &Limits, st: &mut PruneStats) -> Value {
+/// `keep`: the path of a string already shaped as text ([`shape_dominant_string`]). It is not
+/// cut again, and the containers on its way are not summarised or capped away.
+fn prune(
+    v: &Value,
+    depth: usize,
+    lim: &Limits,
+    st: &mut PruneStats,
+    path: &mut Vec<Seg>,
+    keep: Option<&[Seg]>,
+) -> Value {
+    let on_path = keep.is_some_and(|k| k.starts_with(path));
     match v {
         Value::Array(a) => {
-            if depth >= lim.depth {
+            if depth >= lim.depth && !on_path {
                 st.depth_cut += 1;
                 return json!(format!("{MARK} array of {} items", a.len()));
             }
-            let keep = a.len().min(lim.items);
-            let mut out: Vec<Value> = a[..keep]
-                .iter()
-                .map(|x| prune(x, depth + 1, lim, st))
-                .collect();
-            if a.len() > keep {
+            // The kept string's item stays, after the first items.
+            let kept_idx = keep
+                .filter(|_| on_path)
+                .and_then(|k| match k.get(path.len()) {
+                    Some(Seg::Idx(i)) if *i >= lim.items => Some(*i),
+                    _ => None,
+                });
+            let n = a.len().min(lim.items);
+            let mut out = Vec::new();
+            for i in (0..n).chain(kept_idx) {
+                path.push(Seg::Idx(i));
+                out.push(prune(&a[i], depth + 1, lim, st, path, keep));
+                path.pop();
+            }
+            if a.len() > out.len() {
                 st.arrays_capped += 1;
-                st.items_omitted += a.len() - keep;
+                st.items_omitted += a.len() - out.len();
                 out.push(json!(format!(
                     "{MARK} {} more items, {} in total",
-                    a.len() - keep,
+                    a.len() - out.len(),
                     a.len()
                 )));
             }
             Value::Array(out)
         }
         Value::Object(m) => {
-            if depth >= lim.depth {
+            if depth >= lim.depth && !on_path {
                 st.depth_cut += 1;
                 let names: Vec<&str> = m.keys().take(5).map(String::as_str).collect();
                 return json!(format!(
@@ -323,25 +451,35 @@ fn prune(v: &Value, depth: usize, lim: &Limits, st: &mut PruneStats) -> Value {
                     if m.len() > 5 { ", ..." } else { "" }
                 ));
             }
+            let kept_key = keep
+                .filter(|_| on_path)
+                .and_then(|k| match k.get(path.len()) {
+                    Some(Seg::Key(key)) => Some(key.as_str()),
+                    _ => None,
+                });
             let mut out = Map::new();
-            for (k, x) in m.iter().take(lim.keys) {
-                out.insert(k.clone(), prune(x, depth + 1, lim, st));
+            for (i, (k, x)) in m.iter().enumerate() {
+                if i < lim.keys || kept_key == Some(k.as_str()) {
+                    path.push(Seg::Key(k.clone()));
+                    out.insert(k.clone(), prune(x, depth + 1, lim, st, path, keep));
+                    path.pop();
+                }
             }
-            if m.len() > lim.keys {
+            if m.len() > out.len() {
                 st.objects_capped += 1;
-                st.keys_omitted += m.len() - lim.keys;
+                st.keys_omitted += m.len() - out.len();
                 out.insert(
                     format!("{MARK} omitted"),
                     json!(format!(
                         "{} more keys, {} in total",
-                        m.len() - lim.keys,
+                        m.len() - out.len(),
                         m.len()
                     )),
                 );
             }
             Value::Object(out)
         }
-        Value::String(s) if s.len() > lim.string => {
+        Value::String(s) if s.len() > lim.string && keep != Some(path.as_slice()) => {
             let cut = floor_char_boundary(s, lim.string);
             st.strings_cut += 1;
             st.bytes_cut += s.len() - cut;
@@ -366,21 +504,26 @@ fn is_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && line[hashes..].starts_with(' ')
 }
 
-fn shape_text(
-    raw: &str,
-    raw_tokens: usize,
-    cfg: &ShapeConfig,
-    handle: &str,
-) -> (String, PruneStats) {
+/// The first lines of a text and an outline of the headings in the rest.
+struct HeadOutline {
+    /// Head lines, then the heading outline (if any); ends with a newline.
+    body: String,
+    /// What the head shows, e.g. "lines 1-80 below, the other 520 omitted".
+    shown: String,
+    total_lines: usize,
+    stats: PruneStats,
+}
+
+fn head_outline(raw: &str, cfg: &ShapeConfig) -> HeadOutline {
     let total_lines = raw.lines().count();
     let budget = cfg.mcp_text_head_bytes.max(1);
-    let mut head = String::new();
+    let mut body = String::new();
     let mut head_lines = 0;
     for line in raw.split_inclusive('\n') {
-        if head.len() + line.len() > budget {
+        if body.len() + line.len() > budget {
             break;
         }
-        head.push_str(line);
+        body.push_str(line);
         head_lines += 1;
     }
     let mut stats = PruneStats {
@@ -390,7 +533,7 @@ fn shape_text(
     let shown = if head_lines == 0 {
         // One line longer than the whole budget: show its start.
         let cut = floor_char_boundary(raw, budget);
-        head.push_str(&raw[..cut]);
+        body.push_str(&raw[..cut]);
         stats.bytes_cut = raw.len() - cut;
         format!("the first {cut} of {} bytes below", raw.len())
     } else {
@@ -399,12 +542,9 @@ fn shape_text(
             total_lines - head_lines
         )
     };
-    if !head.ends_with('\n') {
-        head.push('\n');
+    if !body.ends_with('\n') {
+        body.push('\n');
     }
-    let mut text = format!(
-        "{MARK} Large MCP result (text, ~{raw_tokens} tokens, {total_lines} lines): {shown}. Full original: `aaes show {handle}` (add --lines a-b or --grep pattern).\n{head}"
-    );
     let headings: Vec<(usize, &str)> = raw
         .lines()
         .enumerate()
@@ -412,22 +552,39 @@ fn shape_text(
         .filter(|(_, l)| is_heading(l))
         .collect();
     if !headings.is_empty() {
-        text.push_str(&format!(
-            "{MARK} Headings in the omitted lines (line numbers in the full original):\n"
-        ));
+        body.push_str(&format!("{MARK} Headings in the omitted lines:\n"));
         for (i, l) in headings.iter().take(TEXT_OUTLINE_MAX) {
             let l = l.trim_end();
             let cut = floor_char_boundary(l, TEXT_OUTLINE_LINE_BYTES);
-            text.push_str(&format!("  {}  {}\n", i + 1, &l[..cut]));
+            body.push_str(&format!("  {}  {}\n", i + 1, &l[..cut]));
         }
         if headings.len() > TEXT_OUTLINE_MAX {
-            text.push_str(&format!(
+            body.push_str(&format!(
                 "  ({} more headings)\n",
                 headings.len() - TEXT_OUTLINE_MAX
             ));
         }
     }
-    (text, stats)
+    HeadOutline {
+        body,
+        shown,
+        total_lines,
+        stats,
+    }
+}
+
+fn shape_text(
+    raw: &str,
+    raw_tokens: usize,
+    cfg: &ShapeConfig,
+    handle: &str,
+) -> (String, PruneStats) {
+    let h = head_outline(raw, cfg);
+    let text = format!(
+        "{MARK} Large MCP result (text, ~{raw_tokens} tokens, {} lines): {}; heading line numbers count in the full original. Full original: `aaes show {handle}` (add --lines a-b or --grep pattern).\n{}",
+        h.total_lines, h.shown, h.body
+    );
+    (text, h.stats)
 }
 
 #[cfg(test)]
@@ -647,6 +804,7 @@ mod tests {
         let loose = ShapeConfig {
             mcp_max_string_bytes: 100_000,
             mcp_target_tokens: 100_000,
+            mcp_text_head_bytes: 100_000,
             ..ShapeConfig::default()
         };
         assert_eq!(
@@ -706,5 +864,118 @@ mod tests {
         assert_eq!(server_of("mcp__solo"), Some("solo"));
         assert_eq!(server_of("mcp____x"), None);
         assert_eq!(server_of("Read"), None);
+    }
+
+    fn markdown(sections: usize) -> String {
+        let mut raw = String::from("# Report\n");
+        for sec in 0..sections {
+            raw.push_str(&format!("## Section {sec}\n"));
+            for l in 0..20 {
+                raw.push_str(&format!(
+                    "line {l} of section {sec} with some padding text\n"
+                ));
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn json_wrapping_one_long_text_shapes_that_text_like_text() {
+        let md = markdown(30);
+        let raw = serde_json::to_string(&json!({
+            "query": "explain compute",
+            "answer": md,
+            "related": (0..40).map(|i| format!("symbol_{i}")).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let s = shape_response(&blocks(&raw), &cfg(), H).unwrap();
+        assert_eq!(s.format, Format::Json);
+        let v = body(&s.text);
+        let answer = v["answer"].as_str().unwrap();
+        // Head plus outline, not a 600-byte cut.
+        assert!(
+            answer.starts_with(&format!("{MARK} Long text (")),
+            "{answer}"
+        );
+        assert!(answer.contains("# Report\n## Section 0\nline 0 of section 0"));
+        assert!(answer.len() > 3_000, "{}", answer.len());
+        let last = md.lines().position(|l| l == "## Section 29").unwrap() + 1;
+        assert!(
+            answer.contains(&format!("  {last}  ## Section 29\n")),
+            "{answer}"
+        );
+        assert!(answer.contains(&format!("`aaes show {H}`")));
+        assert!(s.stats.lines_omitted > 0);
+        // The rest is still shaped by the JSON rules.
+        assert_eq!(v["query"], "explain compute");
+        assert!(
+            v["related"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .ends_with("40 in total")
+        );
+        assert!(s.text.len() < raw.len() / 3);
+    }
+
+    #[test]
+    fn long_text_past_the_item_and_key_limits_is_kept() {
+        let md = markdown(30);
+        // In item 50 of an array (past 20 items), under a key past the first 50 (sorted or not).
+        let mut items: Vec<Value> = (0..60).map(|i| json!({ "id": i })).collect();
+        let mut obj: Map<String, Value> = (0..60).map(|i| (format!("k{i:02}"), json!(i))).collect();
+        obj.insert("zz_doc".into(), json!(md));
+        items[50] = Value::Object(obj);
+        let raw = serde_json::to_string(&Value::Array(items)).unwrap();
+        let s = shape_response(&blocks(&raw), &cfg(), H).unwrap();
+        assert!(s.text.contains("Long text ("), "{}", s.text);
+        assert!(s.text.contains("## Section 29"));
+        let v = body(&s.text);
+        assert!(
+            v.as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .ends_with("60 in total")
+        );
+    }
+
+    #[test]
+    fn serialized_result_in_a_string_is_unwrapped_and_reserialized() {
+        let md = markdown(30);
+        let inner = json!([{ "type": "text", "text": md }]);
+        let s = shape_response(&Value::String(inner.to_string()), &cfg(), H).unwrap();
+        assert_eq!(s.format, Format::Text);
+        assert_eq!(
+            s.raw, md,
+            "the stored original is the text, not its wrapper"
+        );
+        // Still a string, holding the same block structure.
+        let back: Value = serde_json::from_str(s.replacement.as_str().unwrap()).unwrap();
+        assert_eq!(back[0]["type"], "text");
+        assert_eq!(back[0]["text"], json!(s.text));
+        assert!(s.text.contains("# Report\n## Section 0"));
+
+        // A serialized CallToolResult with isError still passes through.
+        let err = json!({ "content": [{ "type": "text", "text": md }], "isError": true });
+        assert_eq!(
+            shape_response(&Value::String(err.to_string()), &cfg(), H)
+                .unwrap_err()
+                .0,
+            McpSkip::Error
+        );
+        // A tool's own JSON array whose items have a non-block `type` is plain JSON, not blocks.
+        let own = serde_json::to_string(&json!(
+            (0..300).map(|i| json!({ "type": "function", "name": format!("f{i}"), "doc": "d".repeat(50) })).collect::<Vec<_>>()
+        ))
+        .unwrap();
+        let s = shape_response(&Value::String(own), &cfg(), H).unwrap();
+        assert_eq!(s.format, Format::Json);
+        assert!(s.replacement.as_str().unwrap().starts_with(MARK));
     }
 }

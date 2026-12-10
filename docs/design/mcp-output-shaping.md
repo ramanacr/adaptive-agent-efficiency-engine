@@ -39,6 +39,11 @@ A result is shaped only if **all** of these hold:
 6. Shaping saves at least `mcp_min_saving` (30%). Otherwise it passes through as `no_gain`.
 7. The full original was stored under a new handle. If the store fails, nothing is cut.
 
+A string `tool_response` that is itself a serialized result (a JSON array of MCP content blocks,
+or a `CallToolResult` object) is unwrapped, shaped like the unwrapped result, and serialized back
+into a string. An `isError` inside it still passes through. A tool's own JSON array whose items have
+a `type` field outside the MCP block types is treated as ordinary JSON.
+
 Multiple text blocks are joined with newlines and replaced by one block (the first block's other
 fields, such as `annotations`, are kept). The container type is kept: a string stays a string,
 an array an array, an object keeps all its other fields (`isError`, `_meta`, `structuredContent`).
@@ -58,6 +63,10 @@ is stated with exact counts; the full original is one command away.
 - Containers deeper than *D* levels (8) become `"[aaes] array of 40 items"` or
   `"[aaes] object with 6 keys: a, b, c, d, e, ..."`: an outline of what is below.
 - Numbers, booleans and null are never changed.
+- A string that holds at least half of the result's bytes (Markdown or code wrapped in JSON,
+  common for code-graph servers) is not cut to the string limit. It gets the text treatment
+  below, in place: its first lines plus a heading outline, with line numbers counted within that
+  string. Its item and key stay even when they are past the array or key limits.
 - If the result is still above `mcp_target_tokens` (1500), all limits are halved, down to fixed
   floors (3 items, 80 bytes, 8 keys, depth 3), and the pass is repeated, at most six times.
 - The result is compact JSON (valid, so the model can still reason about its structure), behind a

@@ -17,7 +17,7 @@
 |---|---|
 | `spikes/mcp-probe/probe_server.py` | Synthetic MCP server over stdio, standard-library Python. Its tools and markers are listed below. |
 | `spikes/hook-probe` (`hook-probe`) | Hook handler that logs the payload shape (string lengths only, no content), `agent_type` and `transcript_path`. With `--replace` it swaps an MCP result for `AAES-MCP-<KEY>-7731`, under the key set by `--mcp-key mcp\|tool\|both`. `--mcp-string` returns a bare string instead. |
-| `spikes/mcp-probe/read_transcript.py` | For each MCP call in a session (sub-agents included), prints: what the model saw (markers, size, first 100 characters), the transcript's `toolUseResult` (markers), the tool_use → tool_result time, the `aaes show` calls, and the markers in the answers. |
+| `spikes/mcp-probe/read_transcript.py` | For each MCP call in a session (sub-agents included), prints: what the model saw (markers, size, first 100 characters), the transcript's `toolUseResult` (markers), the tool_use → tool_result time, the `aaes show` calls, and the markers in the answers. Calls are paired with their results across all of the session's files; a call with no result is listed separately. |
 
 Probe server tools:
 
@@ -62,7 +62,8 @@ Settings for the hook probe. One file per variant. The same hook is also registe
 
 ```powershell
 function New-ProbeSettings([string]$Name, [string]$ProbeArgs) {
-  $cmd = "$probe cmd --log $W/$Name.probe.jsonl $ProbeArgs"
+  # Quoted: an unquoted path with a space makes the hook fail open without any visible error.
+  $cmd = "`"$probe`" cmd --log `"$W/$Name.probe.jsonl`" $ProbeArgs"
   $h = @{ type = 'command'; command = $cmd; timeout = 10 }
   @{ hooks = @{
       PostToolUse        = @(@{ matcher = 'mcp__.*'; hooks = @($h) })
@@ -135,9 +136,13 @@ Run 'L1-aaes-main' 'aaes-on' 'Call mcp__probe__big_json once. Reply with the fir
 Run 'L1-aaes-sub'  'aaes-on' 'Use the Task tool to start one general-purpose sub-agent that calls mcp__probe__big_json once and returns the first line of the result verbatim. Reply with that line.' 'aaes-on'
 ```
 
-Record:
+First, check that the hook ran. A hook that fails to start fails open: the model then sees the original, which looks exactly like "this key does not work". So before judging any key, confirm that `<variant>.probe.jsonl` has a `PostToolUse` row for `mcp__probe__big_text` with `"replaced"` set, from each run. The sub-agent runs must also show `agent_type`. If the file is missing or empty, fix the setup first: the paths in the settings file, and `hook-probe` on its own. `hook-probe` exits with an error on a mistyped `--mcp-key`.
 
-- The hook fired in each run: the `<variant>.probe.jsonl` file has a `PostToolUse` row for `mcp__probe__big_text`, and the sub-agent runs show `agent_type`.
+```powershell
+Get-Content "$W/key-mcp.probe.jsonl" | ForEach-Object { $_ | ConvertFrom-Json } | Select-Object event, tool, agent_type, replaced
+```
+
+Record:
 - For each key variant, whether the model saw the marker: `seen_markers` in the report, and the answer. The marker `AAES-MCP-MCP-7731` means `updatedMCPToolOutput` applied, and `AAES-MCP-TOOL-7731` means `updatedToolOutput` applied.
 - For `aaes-on`: the answer starts with `[aaes] Large MCP result (JSON`. `$W/aaes-on.aaes-home/sessions/*/events.jsonl` has `"kind":"mcp","action":"shaped"`, and `aaes logs --errors` (with that `AAES_HOME`) shows nothing.
 

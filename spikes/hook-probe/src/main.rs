@@ -73,6 +73,11 @@ fn parse_args() -> (String, Opts) {
             "--mcp-string" => o.mcp_string = true,
             "--mcp-key" => {
                 o.mcp_key = args.get(i + 1).cloned().unwrap_or_default();
+                // A typo would silently replace nothing and read as "this key does not work".
+                if !matches!(o.mcp_key.as_str(), "mcp" | "tool" | "both") {
+                    eprintln!("hook-probe: --mcp-key must be mcp, tool or both");
+                    std::process::exit(2);
+                }
                 i += 1;
             }
             _ => {}

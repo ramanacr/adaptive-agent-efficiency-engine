@@ -68,8 +68,20 @@ class ReadTranscriptTest(unittest.TestCase):
             f.write(json.dumps(use("c", "mcp__probe__big_text", "2026-12-10T10:00:02Z")) + "\n")
             f.write(json.dumps(result("c", "ORCA-5512 text", "2026-12-10T10:00:02.100Z", None)) + "\n")
 
+        # A sub-agent call whose result was written to the main file, and one with no result.
+        with open(os.path.join(sub, "agent-2.jsonl"), "w") as f:
+            f.write(json.dumps(use("d", "mcp__probe__structured", "2026-12-10T10:00:03Z")) + "\n")
+            f.write(json.dumps(use("e", "mcp__probe__small", "2026-12-10T10:00:04Z")) + "\n")
+        with open(main, "a") as f:
+            f.write(json.dumps(result("d", "STRUCT-SIDE-2718", "2026-12-10T10:00:03.500Z", None)) + "\n")
+
         out = read_transcript.read(main)
-        self.assertEqual(len(out["calls"]), 2)
+        self.assertEqual(len(out["calls"]), 3)
+        d = [c for c in out["calls"] if c["tool"] == "mcp__probe__structured"][0]
+        self.assertEqual((d["result_in"], d["latency_ms"], d["seen_markers"]), ("main", 500, ["STRUCT-SIDE-2718"]))
+        self.assertTrue(d["where"].startswith("s1"))
+        self.assertEqual([u["tool"] for u in out["unpaired"]], ["mcp__probe__small"])
+        out["calls"] = [c for c in out["calls"] if c is not d]
         a, c = out["calls"]
         self.assertEqual((a["where"], a["latency_ms"], a["seen_markers"]), ("main", 250, ["AAES-MCP-MCP-7731"]))
         self.assertEqual(a["record_markers"], ["team-alpha-0001"], "transcript kept the original")
