@@ -55,17 +55,32 @@ FD_DUP = re.compile(r"\d*>&\d+")
 # Redirect of stdout (or of both streams, `&>`) to a file. `2>file` keeps stdout flowing.
 STDOUT_REDIRECT = re.compile(r"(?:^|[^\d>&])(?:1|&)?>>?\s*[^\s&>|]")
 QUOTED = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'")
-HEREDOC_BODY = re.compile(r"(<<-?\s*\S+[^\n]*)\n.*", re.S)
+# A heredoc body: from the line after `<<WORD` (quoted or not, `<<-` too, not a `<<<`
+# here-string) up to and including the terminator line. Commands after the terminator are
+# kept. An unterminated heredoc runs to the end of the command.
+HEREDOC_BODY = re.compile(
+    r"((?<!<)<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n.*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|\Z)", re.S
+)
+
+
+def strip_heredocs(cmd: str) -> str:
+    """The command without heredoc bodies: a script fed to `python - <<'EOF'` is data,
+    not shell, whatever its lines start with."""
+    return HEREDOC_BODY.sub(r"\1", cmd)
 
 
 def shell_syntax(cmd: str) -> str:
-    """The command with quoted strings emptied and heredoc bodies dropped, so a `>` or `|`
+    """The command with heredoc bodies dropped and quoted strings emptied, so a `>` or `|`
     inside `python -c "..."` or a heredoc is not read as shell syntax."""
-    return QUOTED.sub("''", HEREDOC_BODY.sub(r"\1", cmd))
+    return QUOTED.sub("''", strip_heredocs(cmd))
 
 
 def classify_bash(cmd: str) -> str:
-    """Return `test_build`, `file_read`, `search` or `other` for one Bash command."""
+    """Return `test_build`, `file_read`, `search` or `other` for one Bash command.
+
+    Heredoc bodies are dropped first. Quoted text is kept: `bash -c "npm test"` runs a test.
+    """
+    cmd = strip_heredocs(cmd)
     if TEST_BUILD.search(cmd):
         return "test_build"
     if FILE_READ.search(cmd):

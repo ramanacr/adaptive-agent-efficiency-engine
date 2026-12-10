@@ -61,6 +61,16 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(c("timeout 600 dotnet test"), "test_build")
         self.assertEqual(c("git stash\ncargo test"), "test_build")
 
+    def test_heredoc_bodies_are_not_commands(self):
+        c = tool_mix.classify_bash
+        edit = "python - <<'E'\ns = open(p).read()\nmake = 1\ncat = 2\nE\n"
+        self.assertEqual(c(edit + "git diff --stat"), "other")
+        self.assertEqual(c(edit + "cargo test --test builder 2>&1 | tail -8"), "test_build")
+        self.assertEqual(c("cat <<-EOF > notes.txt\n\tcargo test\n\tEOF"), "file_read")
+        # An unterminated heredoc runs to the end; a here-string is not a heredoc.
+        self.assertEqual(c("python - <<EOF\ncargo build"), "other")
+        self.assertEqual(c('grep -c x <<< "a"\ncargo test'), "test_build")
+
     def test_filtered(self):
         f = tool_mix.is_filtered
         self.assertTrue(f("cargo test 2>&1 | tail -30"))
@@ -82,6 +92,14 @@ class ClassifyTest(unittest.TestCase):
         # Real shell syntax next to quotes or on the heredoc line still counts.
         self.assertTrue(f('pytest -k "a > b" | tail -5'))
         self.assertTrue(f("python -m unittest <<EOF > out.txt\nx\nEOF"))
+
+    def test_filtered_after_heredoc_terminator(self):
+        # Edit a file with a heredoc script, then run the tests in the same Bash call.
+        f = tool_mix.is_filtered
+        edit = "python - <<'E'\ns = open(p).read().replace(a, b)\nprint(1 > 0)\nE\n"
+        self.assertTrue(f(edit + "cargo test --test builder help:: 2>&1 | tail -8"))
+        self.assertFalse(f(edit + "cargo test --test builder help:: 2>&1"))
+        self.assertTrue(f('cat <<"EOF" > a.txt\nx\nEOF\nnpm test --silent'))
 
 
 class CollectTest(unittest.TestCase):
