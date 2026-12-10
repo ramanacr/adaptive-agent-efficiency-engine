@@ -42,7 +42,7 @@ You do not need admin rights.
 
 | Mode | Default on | How it works |
 |---|---|---|
-| `http` | Windows | Claude Code sends hook events to a resident server (`aaes serve`) on `127.0.0.1:47830`. The `SessionStart` hook starts the server if it is not running. A random token in `AAES_HOOK_TOKEN` authenticates each request. |
+| `http` | Windows | Claude Code sends hook events to a resident server (`aaes serve`) on `127.0.0.1:47830`. The `SessionStart` hook starts the server if it is not running. A random token in `AAES_HOOK_TOKEN` authenticates each request. If the shell that starts Claude Code already has a different `AAES_HOOK_TOKEN` set (for example, a Claude Code process started from another Claude Code session), that value takes precedence over the settings file and the server rejects the hook calls. |
 | `command` | macOS, Linux | Claude Code starts `aaes hook` once per tool call. |
 
 Select a mode with `aaes init --mode http|command`. Use `aaes init --dry-run` to see the result first.
@@ -104,6 +104,8 @@ The agent cannot pipe or range an MCP tool result, so a large one enters the con
 Claude Code itself saves MCP results above about 25k tokens to a file and shows the agent only a notice (AAES passes that through as `host_truncated`), so MCP shaping acts on results between `mcp_threshold_tokens` and that cap.
 
 This is a prototype: its hook surface was checked on Claude Code 2.1.330, but its saving on real work has not been measured yet. Try it in shadow mode first (`"shadow": ["mcp"]`). After you change either setting, run `aaes init` again: it routes MCP tools (`mcp__*`) to the hook only when MCP shaping or its shadow mode is on. Design and open checks: `docs/design/mcp-output-shaping.md`.
+
+Routing MCP tools to the hook adds the hook's cost to every MCP call, small ones included, not only to the large results that get shaped. On Windows 11 with Claude Code 2.1.330 this was about 19 ms per call at the median in `http` mode and about 227 ms in `command` mode (check L8). This is one reason `mcp_shaping` accepts a list of servers: route only the servers whose results are large.
 
 ## 4. How the agent learns about AAES
 
