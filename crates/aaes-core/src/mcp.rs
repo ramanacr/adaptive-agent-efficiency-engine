@@ -60,6 +60,9 @@ pub enum McpSkip {
     Small,
     /// Shaping would save less than `mcp_min_saving`.
     NoGain,
+    /// Claude Code's own notice for a result over its MCP output cap (the result was saved to a
+    /// file; the hook gets only the notice). Nothing to shape.
+    HostTruncated,
 }
 
 impl McpSkip {
@@ -71,6 +74,7 @@ impl McpSkip {
             McpSkip::Empty => "empty",
             McpSkip::Small => "small",
             McpSkip::NoGain => "no_gain",
+            McpSkip::HostTruncated => "host_truncated",
         }
     }
 }
@@ -203,12 +207,25 @@ fn serialized_result(s: &str) -> Option<Value> {
     ok.then_some(v)
 }
 
+/// The phrase in Claude Code's notice for a result over its MCP output cap (observed on
+/// 2.1.330: a plain string of about 1.2 KB, in place of the result).
+const HOST_CAP_PHRASE: &str = "exceeds maximum allowed tokens";
+
+/// Whether `resp` is the host's cap notice rather than a tool result: a short plain string.
+fn is_host_cap_notice(resp: &Value) -> bool {
+    resp.as_str()
+        .is_some_and(|s| s.len() <= 4096 && s.contains(HOST_CAP_PHRASE))
+}
+
 /// Shape an MCP `tool_response`, or say why it passes through (with its size in bytes).
 pub fn shape_response(
     resp: &Value,
     cfg: &ShapeConfig,
     handle: &str,
 ) -> Result<McpShape, (McpSkip, usize)> {
+    if is_host_cap_notice(resp) {
+        return Err((McpSkip::HostTruncated, value_bytes(resp)));
+    }
     // A result serialized into a string: shape what it holds, return it serialized again.
     if let Some(inner) = resp.as_str().and_then(serialized_result) {
         let mut shaped = shape_response(&inner, cfg, handle)?;
@@ -911,6 +928,23 @@ mod tests {
         assert_eq!(v["doc"], json!(doc), "not cut to the string limit");
         assert_eq!(s.stats.strings_cut, 0);
         assert!(v["items"].as_array().unwrap().len() < 40);
+    }
+
+    #[test]
+    fn host_cap_notice_passes_through_as_host_truncated() {
+        let notice = "Error: result (27,480 tokens) exceeds maximum allowed tokens (25,000). Output has been saved to /home/user/.claude/projects/p/tool-results/mcp-example-1.txt. Use Read or Grep on that file.";
+        let low = ShapeConfig {
+            mcp_threshold_tokens: 1,
+            ..cfg()
+        };
+        assert_eq!(
+            shape_response(&json!(notice), &low, H).unwrap_err().0,
+            McpSkip::HostTruncated
+        );
+        // The same words inside a large block result are tool content, not the notice.
+        let mut raw = symbols(150);
+        raw.push_str(notice);
+        assert!(shape_response(&blocks(&raw), &cfg(), H).is_ok());
     }
 
     #[test]

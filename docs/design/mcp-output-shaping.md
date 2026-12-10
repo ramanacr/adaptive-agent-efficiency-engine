@@ -1,7 +1,13 @@
 # MCP output shaping (M3 prototype)
 
 Status: **prototype, off by default.** Decision record: ADR-026 (PROPOSED) in
-`Implementation Docs/02_ARCHITECTURE_ADRS.md`. Roadmap item: M3, "MCP output shaping".
+`Implementation Docs/02_ARCHITECTURE_ADRS.md`. Roadmap item: M3, "MCP output shaping". Hook-surface
+live checks L1–L6 A passed on Claude Code 2.1.330 (section 7); L6 B, L7 and L8 remain.
+
+**Where it acts.** Claude Code caps MCP results at about 25k tokens (`MAX_MCP_OUTPUT_TOKENS`):
+above that it saves the result to a file and gives the hook and the model a ~1.2 KB notice, and
+the model reads the file with `Read` or `Grep`, which the existing shapers already cover. So MCP
+shaping acts on results between `mcp_threshold_tokens` (3000) and the host cap.
 
 ## 1. Why MCP, and why now
 
@@ -19,10 +25,14 @@ the model has no way to help itself.
 
 In scope: results of MCP tools that Claude Code calls (`mcp__<server>__<tool>`, plugin servers
 `mcp__plugin_<plugin>_<server>__<tool>`), replaced through the existing `PostToolUse` hook.
+Payloads seen on 2.1.330: an array of content blocks, or a string (a serialized
+`structuredContent`, or the host's cap notice).
 
 Not in scope: an MCP proxy (FUN-001, separate M3 item), an MCP recovery tool (recovery stays
-`aaes show <handle>` through the shell), Codex (its hooks cannot replace output, ADR-002), and
-`structuredContent` (left untouched, see L7).
+`aaes show <handle>` through the shell), Codex (its hooks cannot replace output, ADR-002). A
+`structuredContent` object inside a `CallToolResult` is left untouched; on 2.1.330 the hook never
+sees that form, because a result with `structuredContent` arrives as the serialized
+`structuredContent` string alone, which is shaped as JSON (L2, L7).
 
 ## 3. What gets shaped
 
@@ -32,7 +42,10 @@ A result is shaped only if **all** of these hold:
    ["mcp"]`) computes and logs the shaped size for every server, but delivers the original.
 2. The payload has a known shape: a string, an array of content blocks, or a `CallToolResult`
    object with a `content` array. Anything else passes through with a schema-drift warning.
-3. It is not an error: `isError: true` passes through, however large.
+3. It is not an error: `isError: true` passes through, however large. (On 2.1.330 errors fire only
+   `PostToolUseFailure`, which AAES does not handle; the guard is defence.)
+   It is not the host's cap notice (a short string with "exceeds maximum allowed tokens"): that
+   passes through as `host_truncated`.
 4. Every content block is a text block. Any image, audio, resource or unknown block makes the
    whole result pass through, as does text with NUL bytes.
 5. It is large: at least `mcp_threshold_tokens` (default 3000) estimated tokens.
@@ -49,6 +62,8 @@ a `type` field outside the MCP block types is treated as ordinary JSON.
 Multiple text blocks are joined with newlines and replaced by one block (the first block's other
 fields, such as `annotations`, are kept). The container type is kept: a string stays a string,
 an array an array, an object keeps all its other fields (`isError`, `_meta`, `structuredContent`).
+Claude Code 2.1.330 does not enforce the container type for MCP output (L3: a bare string
+replacing a block array was applied); keeping it is hygiene against a future check.
 
 ## 4. How it is shaped (loss-aware, never paraphrased)
 
@@ -109,13 +124,12 @@ and `--tail` work as for search results. A minified one-line JSON result is one 
   `BashOutput`.
 - **Off means unchanged.** With the option off, the hook returns `{}` for MCP tools and records
   nothing, exactly as before. Read/Grep/Bash/PowerShell handling does not change in any mode.
-- **Output key.** The hook returns the replacement in both `updatedMCPToolOutput` (the field
-  Claude Code documents for MCP tools) and `updatedToolOutput` (what AAES uses for built-in
-  tools), with the same value. A key that does not apply is ignored (M1 spike). L1 decides which
-  one to keep.
+- **Output key.** The hook returns the replacement in `updatedMCPToolOutput`, the field Claude
+  Code documents for MCP tools. On 2.1.330 `updatedToolOutput` also works for MCP tools (L1);
+  AAES uses only the MCP-specific key.
 - **Events.** Kind `mcp`; reasons `json` / `text` (shaped), `error`, `non_text`, `unknown_shape`,
-  `empty`, `small`, `no_gain`, `store_failed`. The detail holds structural counts only (items,
-  keys, bytes and lines omitted, passes). No result content, query or argument is logged; the
+  `empty`, `small`, `no_gain`, `host_truncated`, `store_failed`. The detail holds structural
+  counts only (items, keys, bytes and lines omitted, passes). No result content, query or argument is logged; the
   tool name is. `aaes report` shows MCP as its own family.
 - **Session guidance** gains one sentence about shortened MCP results when the option is on.
 - **Fail open.** Every failure returns `{}` (the panic guard in `hook::handle_safe` included).
@@ -165,6 +179,21 @@ and a hook probe: `docs/spikes/M3-mcp-live-checks.md`.
 - **L8, latency.** Hook latency on MCP calls in HTTP mode (Windows) and command mode.
 - **L9, transcripts.** Does the transcript record the original or the replaced output? This
   decides whether `aaes mine` and `aaes replay` can measure MCP sizes after shaping.
+
+Results on Claude Code 2.1.330 (full table and run ids: `docs/spikes/M3-mcp-live-checks.md`):
+
+| Check | Result | Change made |
+|---|---|---|
+| L1 | Both keys replace MCP output, main thread and sub-agents; the anchored matcher is accepted | Use `updatedMCPToolOutput` only |
+| L2 | Block array; a string for `structuredContent` and for the cap notice | Contract cases now use these shapes |
+| L3 | Container type not enforced | None (kept as hygiene) |
+| L4 | Host caps at ~25k tokens and persists to a file; the hook gets a notice | `host_truncated` pass-through |
+| L5 | Errors fire only `PostToolUseFailure` | None |
+| L6 A | Text: 3/3 correct, one `aaes show --lines` each, cost -34%; JSON over the cap: identical arms | `read_transcript.py` counts quoted-path `aaes show` |
+| L7 (in passing) | The model sees only the serialized `structuredContent` | Shaped as JSON; L7 proper still to run |
+| L9 (in passing) | The transcript keeps the replacement | Post-shaping sizes come from AAES events; `replay` needs pre-shaping history |
+
+Not run yet: L6 B (real work, shadow then on), L7 proper, L8 (latency).
 
 ## 8. Open questions
 

@@ -61,6 +61,8 @@ class ReadTranscriptTest(unittest.TestCase):
                 use("a", "mcp__probe__big_json", "2026-12-10T10:00:00.000Z"),
                 result("a", [{"type": "text", "text": "AAES-MCP-MCP-7731 tool=x"}], "2026-12-10T10:00:00.250Z", [{"type": "text", "text": "team-alpha-0001"}]),
                 use("b", "Bash", "2026-12-10T10:00:01Z", "aaes show h_abc --grep Symbol137"),
+                use("b2", "PowerShell", "2026-12-10T10:00:01Z", '& "C:/Program Files/aaes/aaes.exe" show h_abc --lines 1-20'),
+                use("b3", "Bash", "2026-12-10T10:00:01Z", "echo aaes-show-like; ls aaes"),
                 {"type": "assistant", "message": {"content": [{"type": "text", "text": "Owner is team-kestrel-4471"}]}},
             ]:
                 f.write(json.dumps(r) + "\n")
@@ -87,7 +89,7 @@ class ReadTranscriptTest(unittest.TestCase):
         self.assertEqual(a["record_markers"], ["team-alpha-0001"], "transcript kept the original")
         self.assertTrue(c["where"].startswith("s1"))
         self.assertEqual(c["seen_markers"], ["ORCA-5512"])
-        self.assertEqual(len(out["aaes_show"]), 1)
+        self.assertEqual(len(out["aaes_show"]), 2, "plain and quoted-path calls; not look-alikes")
         self.assertEqual(out["answers"][0]["markers"], ["team-kestrel-4471"])
 
 

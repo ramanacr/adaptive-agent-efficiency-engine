@@ -101,7 +101,9 @@ Shadow mode wins over `read_shaping`. The agent sees everything, so there are no
 
 The agent cannot pipe or range an MCP tool result, so a large one enters the context whole. With `"mcp_shaping": true` (or a list of servers, such as `["codegraph"]`), AAES shortens MCP results above `mcp_threshold_tokens`: JSON keeps its structure with arrays, objects and strings cut and each cut marked `[aaes]` with exact counts; text keeps its first lines plus the line numbers of the omitted Markdown headings. The full result is stored under a handle (`aaes show <handle>`). Errors, small results and non-text content (images, resources) pass through.
 
-This is a prototype: it has not yet been checked on a live Claude Code version. Try it in shadow mode first (`"shadow": ["mcp"]`). After you change either setting, run `aaes init` again: it routes MCP tools (`mcp__*`) to the hook only when MCP shaping or its shadow mode is on. Design and open checks: `docs/design/mcp-output-shaping.md`.
+Claude Code itself saves MCP results above about 25k tokens to a file and shows the agent only a notice (AAES passes that through as `host_truncated`), so MCP shaping acts on results between `mcp_threshold_tokens` and that cap.
+
+This is a prototype: its hook surface was checked on Claude Code 2.1.330, but its saving on real work has not been measured yet. Try it in shadow mode first (`"shadow": ["mcp"]`). After you change either setting, run `aaes init` again: it routes MCP tools (`mcp__*`) to the hook only when MCP shaping or its shadow mode is on. Design and open checks: `docs/design/mcp-output-shaping.md`.
 
 ## 4. How the agent learns about AAES
 

@@ -9,10 +9,11 @@
 //!   `additionalContext`.
 //! - Grep (content mode): `content`.
 //! - Bash / PowerShell: `stdout`.
-//! - MCP tools (`mcp__*`, prototype, off by default): **not yet confirmed live**. The shaper
-//!   accepts a string, an array of content blocks or a `CallToolResult` object, and returns the
-//!   same shape in both `updatedMCPToolOutput` and `updatedToolOutput` until a spike shows which
-//!   one Claude Code applies (`docs/design/mcp-output-shaping.md`).
+//! - MCP tools (`mcp__*`, prototype, off by default): `updatedMCPToolOutput`, the MCP-specific
+//!   key. Observed on Claude Code 2.1.330 (M3 live checks): results arrive as an array of content
+//!   blocks, or as a string (a serialized `structuredContent`, or the host's cap notice). The
+//!   shaper also accepts a `CallToolResult` object as defence, and keeps the container type
+//!   (`docs/design/mcp-output-shaping.md`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -841,13 +842,12 @@ fn mcp(c: &Ctx, session: &str, input: &Value) -> Value {
         false,
         detail,
     );
-    // Which key Claude Code applies to MCP tools is a live check (design note, L1); both carry
-    // the same value, and a key that does not apply is ignored.
+    // Both `updatedMCPToolOutput` and `updatedToolOutput` replace MCP output on Claude Code
+    // 2.1.330 (M3 live check L1); AAES uses the MCP-specific key.
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
             "updatedMCPToolOutput": s.replacement,
-            "updatedToolOutput": s.replacement,
         }
     })
 }
@@ -1691,7 +1691,7 @@ mod tests {
         let out = handle(&rt, &mcp_event("m1", "mcp__example__tool", resp.clone()));
         let h = &out["hookSpecificOutput"];
         assert_eq!(h["hookEventName"], "PostToolUse");
-        assert_eq!(h["updatedMCPToolOutput"], h["updatedToolOutput"]);
+        assert!(h["updatedToolOutput"].is_null(), "one key only");
         let new = &h["updatedMCPToolOutput"];
         assert_eq!(new["isError"], false, "container fields kept");
         let text = new["content"][0]["text"].as_str().unwrap();

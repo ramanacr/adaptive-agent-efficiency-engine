@@ -76,6 +76,7 @@ fn fill(v: &mut Value, f: &Fixtures) {
             "{{GREP}}" => *s = f.grep.clone(),
             "{{MCP_JSON}}" => *s = f.mcp_json.clone(),
             "{{MCP_TEXT}}" => *s = f.mcp_text.clone(),
+            "{{MCP_STRUCTURED}}" => *s = f.mcp_json.clone(),
             "{{SMALL}}" => *s = "On branch main\nnothing to commit\n".to_owned(),
             _ => {}
         },
@@ -123,8 +124,19 @@ fn observed_payload_shapes_get_the_expected_decision() {
         let out = hook::handle(&rt, &event);
         let exp = &case["expect"];
 
-        // MCP results may be a string or an array, not only an object.
-        let replaced = !out["hookSpecificOutput"]["updatedToolOutput"].is_null();
+        let is_mcp = event["tool_name"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("mcp__"));
+        // MCP tools use their own key; MCP results may be a string or an array, not only an object.
+        let key = if is_mcp {
+            "updatedMCPToolOutput"
+        } else {
+            "updatedToolOutput"
+        };
+        let replaced = !out["hookSpecificOutput"][key].is_null();
+        if is_mcp && !out["hookSpecificOutput"]["updatedToolOutput"].is_null() {
+            failures.push(format!("{name}: MCP result also in updatedToolOutput"));
+        }
         if replaced != exp["replaced"].as_bool().unwrap() {
             failures.push(format!("{name}: replaced = {replaced}"));
         }
@@ -135,10 +147,7 @@ fn observed_payload_shapes_get_the_expected_decision() {
         }
         if replaced {
             // The replacement keeps the tool's own fields (Claude Code ignores a mismatched shape).
-            let (orig, new) = (
-                &event["tool_response"],
-                &out["hookSpecificOutput"]["updatedToolOutput"],
-            );
+            let (orig, new) = (&event["tool_response"], &out["hookSpecificOutput"][key]);
             if let Some(m) = orig.as_object() {
                 for k in m.keys() {
                     if new.get(k).is_none() {
@@ -151,13 +160,7 @@ fn observed_payload_shapes_get_the_expected_decision() {
             if kind(orig) != kind(new) {
                 failures.push(format!("{name}: replacement changed the container type"));
             }
-            if event["tool_name"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("mcp__"))
-            {
-                if out["hookSpecificOutput"]["updatedMCPToolOutput"] != *new {
-                    failures.push(format!("{name}: updatedMCPToolOutput differs"));
-                }
+            if is_mcp {
                 // The full original is retrievable from the handle in the shaped text.
                 let text = new.to_string();
                 let handle = text

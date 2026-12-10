@@ -21,8 +21,12 @@ except the first 100 characters of each tool result.
 
 import json
 import os
+import re
 import sys
 from datetime import datetime
+
+# `aaes show`, also by path and quoted: `aaes.exe show`, `"C:/x/aaes.exe" show`, `'/x/aaes' show`.
+SHOW_RE = re.compile(r"\baaes(?:\.exe)?[\"']?\s+show\b")
 
 MARKERS = [
     "AAES-MCP-MCP-7731",
@@ -109,7 +113,7 @@ def read(path):
                 if name.startswith("mcp__"):
                     uses[block.get("id")] = (name, ts(rec), place)
                 cmd = (block.get("input") or {}).get("command", "")
-                if "aaes show" in cmd:
+                if SHOW_RE.search(cmd):
                     shows.append({"where": place, "command": cmd[:120]})
             elif kind == "text" and rec.get("type") == "assistant":
                 found = markers_in(block.get("text", ""))
