@@ -1,5 +1,5 @@
 {
-  "about": "Hook inputs in the shapes Claude Code sends, with synthetic content. Field sets come from tool results observed in Claude Code 2.1.209 to 2.1.321 (transcript toolUseResult has the same shape as the hook's tool_response). Placeholders: {{BIG_TS}} large TypeScript file, {{GREP}} large grep output, {{SMALL}} small text. Checked by crates/aaes-runtime/tests/payload_contract.rs. See docs/COMPATIBILITY.md.",
+  "about": "Hook inputs in the shapes Claude Code sends, with synthetic content. Field sets come from tool results observed in Claude Code 2.1.209 to 2.1.321 (transcript toolUseResult has the same shape as the hook's tool_response). Placeholders: {{BIG_TS}} large TypeScript file, {{GREP}} large grep output, {{SMALL}} small text, {{MCP_JSON}} large JSON MCP result, {{MCP_TEXT}} large Markdown MCP result, {{MCP_STRUCTURED}} large serialized structuredContent. The mcp_* shapes were observed on Claude Code 2.1.330 (docs/spikes/M3-mcp-live-checks.md); the CallToolResult object form was not seen there and is covered by unit tests only. They run with mcp_shaping on. Checked by crates/aaes-runtime/tests/payload_contract.rs. See docs/COMPATIBILITY.md.",
   "cases": [
     {
       "name": "read_whole_large",
@@ -140,6 +140,83 @@
         "hook_event_name": "SessionStart", "session_id": "c-start", "cwd": "/repo", "source": "startup"
       },
       "expect": { "replaced": false, "context": true, "event": null }
+    },
+    {
+      "name": "mcp_blocks_json_large",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-blocks", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{MCP_JSON}}" }]
+      },
+      "expect": { "replaced": true, "event": { "kind": "mcp", "action": "shaped", "reason": "json" } }
+    },
+    {
+      "name": "mcp_blocks_text_large",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-text", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{MCP_TEXT}}" }]
+      },
+      "expect": { "replaced": true, "event": { "kind": "mcp", "action": "shaped", "reason": "text" } }
+    },
+    {
+      "name": "mcp_structured_content_string_large",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic); a result with structuredContent arrives as a string holding only the serialized structuredContent",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-structured", "cwd": "/repo",
+        "tool_name": "mcp__plugin_demo_example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": "{{MCP_STRUCTURED}}"
+      },
+      "expect": { "replaced": true, "event": { "kind": "mcp", "action": "shaped", "reason": "json" } }
+    },
+    {
+      "name": "mcp_host_cap_notice",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic); over the host cap (~25k tokens) the hook gets only this ~1.2 KB notice, a plain string on PostToolUse (not an error despite its 'Error:' start); observed wording, synthetic numbers and path",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-cap", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": "Error: result (65,945 characters across 1,812 lines) exceeds maximum allowed tokens. Output has been saved to /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt.\nFormat: Plain text\n- For targeted searches (find a line, locate a string): use grep on the file directly.\n- For analysis or summarization that requires reading the full content: read /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt in chunks of ~400 lines using offset/limit until you have read 100% of it.\n- If the Agent tool is available, do this inside a subagent so the full output stays out of your main context. Give it the instruction above verbatim, and be explicit about what it must return — e.g. \"Read /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt in chunks of ~400 lines using offset/limit until you have read all 1,812 lines, then summarize and quote any key findings verbatim.\" A vague \"summarize this\" may lose detail."
+      },
+      "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "host_truncated" } }
+    },
+    {
+      "name": "mcp_error_post_tool_use_failure",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic); isError and JSON-RPC errors fire only PostToolUseFailure, with tool_response null",
+      "event": {
+        "hook_event_name": "PostToolUseFailure", "session_id": "c-mcp-error", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": null
+      },
+      "expect": { "replaced": false, "event": null }
+    },
+    {
+      "name": "mcp_small",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-small", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{SMALL}}" }]
+      },
+      "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "small" } }
+    },
+    {
+      "name": "mcp_image",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic); text block first",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-image", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{MCP_TEXT}}" }, { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }, { "type": "text", "text": "caption" }]
+      },
+      "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "non_text" } }
     }
   ]
 }

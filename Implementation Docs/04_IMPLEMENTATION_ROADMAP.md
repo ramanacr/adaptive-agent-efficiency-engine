@@ -162,6 +162,7 @@ This is a build sequence, not a promise of timing. Each milestone has objective 
 - MCP recovery tool equivalent to `aaes show`.
 - Agent compatibility/coverage matrix (FUN-012).
 - Build/test renderers (`dotnet build/test`, `ng`/`tsc`, `git diff`) and MCP output shaping (e.g. codegraph, ~10k tokens per call), prioritised by the latest `aaes mine` data.
+  - ⏳ MCP output shaping (2026-12-10): prototype behind `mcp_shaping` (default off), ADR-026 PROPOSED, design and live checks in `docs/design/mcp-output-shaping.md`. Next: the live checks on a pinned Claude Code, then shadow mode on MCP-heavy work.
 - Team policy file and managed deployment notes (FUN-024); winget/Homebrew/Scoop packages.
 
 **Exit**: coverage measured per pinned agent version; no unsupported universal-compatibility claims.

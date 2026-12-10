@@ -24,6 +24,9 @@ pub struct Config {
     /// logs its size, but the agent gets the raw output. For trying a renderer on real traffic
     /// without risk. Shadow mode wins over `read_shaping`.
     pub shadow: Vec<String>,
+    /// Shape large MCP tool results (`mcp__*`; M3 prototype). Off by default: unverified on a
+    /// live Claude Code (see `docs/design/mcp-output-shaping.md`).
+    pub mcp_shaping: McpShaping,
     /// Per-repo overrides (`repos` in `config.json`), longest root first.
     pub repos: Vec<RepoOverride>,
 }
@@ -38,6 +41,53 @@ pub struct RepoOverride {
     pub shape: ShapeConfig,
     pub read_shaping: bool,
     pub shadow: Vec<String>,
+    pub mcp_shaping: McpShaping,
+}
+
+/// Which MCP servers get their results shaped. `config.json`: `"mcp_shaping": false | true |
+/// ["server", ...]`. A server is the part of the tool name between `mcp__` and the next `__`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum McpShaping {
+    #[default]
+    Off,
+    All,
+    Servers(Vec<String>),
+}
+
+impl McpShaping {
+    fn parse(v: &Value) -> Option<Self> {
+        match v {
+            Value::Bool(true) => Some(Self::All),
+            Value::Bool(false) => Some(Self::Off),
+            Value::Array(a) => {
+                let s: Vec<String> = a
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                Some(if s.is_empty() {
+                    Self::Off
+                } else {
+                    Self::Servers(s)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether results of `server` are shaped.
+    pub fn covers(&self, server: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Servers(s) => s.iter().any(|x| x == server),
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        *self != Self::Off
+    }
 }
 
 /// The settings that apply to one tool call: the global ones, or a repo override.
@@ -46,6 +96,7 @@ pub struct Effective<'a> {
     pub shape: &'a ShapeConfig,
     pub read_shaping: bool,
     pub shadow: &'a [String],
+    pub mcp_shaping: &'a McpShaping,
     /// Name of the matching repo override.
     pub repo: Option<&'a str>,
 }
@@ -67,13 +118,14 @@ impl Default for Config {
             followup_window_secs: 300,
             read_shaping: false,
             shadow: Vec::new(),
+            mcp_shaping: McpShaping::Off,
             repos: Vec::new(),
         }
     }
 }
 
 /// Families that `shadow` accepts.
-pub const SHADOW_FAMILIES: &[&str] = &["read", "search"];
+pub const SHADOW_FAMILIES: &[&str] = &["read", "search", "mcp"];
 
 /// Case- and separator-insensitive form of a folder path, without a trailing separator.
 pub fn norm_path(p: &str) -> String {
@@ -104,6 +156,33 @@ fn apply_shape(s: &mut ShapeConfig, v: &Value) {
     if let Some(x) = u("search_max_lines_per_file") {
         s.search_max_lines_per_file = (x as usize).max(1);
     }
+    if let Some(x) = u("mcp_threshold_tokens") {
+        s.mcp_threshold_tokens = x as usize;
+    }
+    if let Some(x) = u("mcp_target_tokens") {
+        s.mcp_target_tokens = (x as usize).max(100);
+    }
+    if let Some(x) = u("mcp_max_array_items") {
+        s.mcp_max_array_items = (x as usize).max(1);
+    }
+    if let Some(x) = u("mcp_max_string_bytes") {
+        s.mcp_max_string_bytes = (x as usize).max(16);
+    }
+    if let Some(x) = u("mcp_max_object_keys") {
+        s.mcp_max_object_keys = (x as usize).max(1);
+    }
+    if let Some(x) = u("mcp_max_depth") {
+        s.mcp_max_depth = (x as usize).max(1);
+    }
+    if let Some(x) = v["mcp_min_saving"]
+        .as_f64()
+        .filter(|x| (0.0..=0.9).contains(x))
+    {
+        s.mcp_min_saving = x;
+    }
+    if let Some(x) = u("mcp_text_head_bytes") {
+        s.mcp_text_head_bytes = (x as usize).max(200);
+    }
 }
 
 fn parse_shadow(v: &Value) -> Option<Vec<String>> {
@@ -117,6 +196,17 @@ fn parse_shadow(v: &Value) -> Option<Vec<String>> {
 }
 
 impl Config {
+    /// Whether any setting (global or a repo override) shapes or shadows MCP results, so
+    /// `aaes init` must route `mcp__*` tools to the hook.
+    pub fn mcp_hooked(&self) -> bool {
+        self.mcp_shaping.is_on()
+            || self.shadow("mcp")
+            || self
+                .repos
+                .iter()
+                .any(|r| r.mcp_shaping.is_on() || r.shadow.iter().any(|f| f == "mcp"))
+    }
+
     /// The shaping family is in shadow mode (global setting).
     pub fn shadow(&self, family: &str) -> bool {
         self.shadow.iter().any(|f| f == family)
@@ -135,12 +225,14 @@ impl Config {
                 shape: &r.shape,
                 read_shaping: r.read_shaping,
                 shadow: &r.shadow,
+                mcp_shaping: &r.mcp_shaping,
                 repo: Some(&r.name),
             },
             None => Effective {
                 shape: &self.shape,
                 read_shaping: self.read_shaping,
                 shadow: &self.shadow,
+                mcp_shaping: &self.mcp_shaping,
                 repo: None,
             },
         }
@@ -179,6 +271,9 @@ impl Config {
         if let Some(s) = parse_shadow(&v["shadow"]) {
             c.shadow = s;
         }
+        if let Some(m) = McpShaping::parse(&v["mcp_shaping"]) {
+            c.mcp_shaping = m;
+        }
         if let Some(b) = v["session_guidance"].as_bool() {
             c.session_guidance = b;
         }
@@ -199,6 +294,8 @@ impl Config {
                     shape,
                     read_shaping: o["read_shaping"].as_bool().unwrap_or(c.read_shaping),
                     shadow: parse_shadow(&o["shadow"]).unwrap_or_else(|| c.shadow.clone()),
+                    mcp_shaping: McpShaping::parse(&o["mcp_shaping"])
+                        .unwrap_or_else(|| c.mcp_shaping.clone()),
                 });
             }
             c.repos.sort_by_key(|r| std::cmp::Reverse(r.root.len()));
@@ -247,5 +344,59 @@ mod tests {
         assert_eq!(c.for_cwd(Some("D:/Work/Application")).repo, None);
         assert_eq!(c.for_cwd(None).repo, None);
         assert_eq!(c.for_cwd(Some("D:/Work/Other")).repo, Some("D:/Work/Other"));
+    }
+
+    #[test]
+    fn mcp_shaping_is_off_by_default_and_parses_server_lists() {
+        let d = Config::default();
+        assert_eq!(d.mcp_shaping, McpShaping::Off);
+        assert!(!d.mcp_hooked());
+        assert_eq!(Config::from_value(&json!({})).mcp_shaping, McpShaping::Off);
+
+        let all = Config::from_value(&json!({ "mcp_shaping": true, "mcp_threshold_tokens": 4000 }));
+        assert!(all.mcp_shaping.covers("anything") && all.mcp_hooked());
+        assert_eq!(all.shape.mcp_threshold_tokens, 4000);
+
+        let some = Config::from_value(&json!({ "mcp_shaping": ["codegraph", ""] }));
+        assert_eq!(
+            some.mcp_shaping,
+            McpShaping::Servers(vec!["codegraph".into()])
+        );
+        assert!(some.mcp_shaping.covers("codegraph") && !some.mcp_shaping.covers("other"));
+        assert_eq!(
+            Config::from_value(&json!({ "mcp_shaping": [] })).mcp_shaping,
+            McpShaping::Off
+        );
+        assert_eq!(
+            Config::from_value(&json!({ "mcp_shaping": "yes" })).mcp_shaping,
+            McpShaping::Off
+        );
+
+        // Every MCP limit is configurable; out-of-range values are clamped or ignored.
+        let t = Config::from_value(&json!({
+            "mcp_max_object_keys": 12,
+            "mcp_max_depth": 0,
+            "mcp_min_saving": 0.5,
+            "mcp_text_head_bytes": 10,
+        }))
+        .shape;
+        assert_eq!(t.mcp_max_object_keys, 12);
+        assert_eq!(t.mcp_max_depth, 1);
+        assert_eq!(t.mcp_min_saving, 0.5);
+        assert_eq!(t.mcp_text_head_bytes, 200);
+        let d = ShapeConfig::default();
+        assert_eq!(
+            Config::from_value(&json!({ "mcp_min_saving": 1.5 }))
+                .shape
+                .mcp_min_saving,
+            d.mcp_min_saving
+        );
+
+        // Shadow mode or a repo override alone also needs the hook.
+        assert!(Config::from_value(&json!({ "shadow": ["mcp"] })).mcp_hooked());
+        let repo = Config::from_value(&json!({ "repos": { "/w/app": { "mcp_shaping": true } } }));
+        assert!(repo.mcp_hooked());
+        assert!(repo.for_cwd(Some("/w/app/src")).mcp_shaping.is_on());
+        assert!(!repo.for_cwd(Some("/w/other")).mcp_shaping.is_on());
     }
 }

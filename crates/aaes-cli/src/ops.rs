@@ -680,11 +680,12 @@ impl Edits {
     }
 }
 
-/// Shaping family for MET-015: whole-file reads (Read tool or shell) vs search.
+/// Shaping family for MET-015: whole-file reads (Read tool or shell), search, MCP results.
 fn family_of(kind: Option<&str>) -> &'static str {
     match kind {
         Some("read" | "shell_read") => "read",
         Some("search") => "search",
+        Some("mcp") => "mcp",
         _ => "other",
     }
 }

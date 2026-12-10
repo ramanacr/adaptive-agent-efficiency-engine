@@ -24,6 +24,7 @@ The Claude desktop app has its own copy of Claude Code. Its version can be newer
 | Read | `file_path`, `offset`, `limit` | `type`, `file.content`, `file.numLines`, `file.startLine`, `file.totalLines`, `file.truncatedByTokenCap` |
 | Grep | `path`, `-A`, `-B`, `-C` | `mode`, `content`, `filenames`, `numFiles` |
 | Bash, PowerShell | `command` | `stdout`, `stderr`, `interrupted`, `isImage`, `persistedOutputPath` |
+| `mcp__*` (prototype, off by default; observed on 2.1.330) | none | the whole `tool_response`: an array of content blocks (`type`, `text`); or a string, which is either the serialized `structuredContent` (when the tool returns one, the `content` side is absent) or the host's cap notice ("exceeds maximum allowed tokens", over ~25k tokens; passed through as `host_truncated`). Errors arrive only on `PostToolUseFailure`. A `CallToolResult` object is accepted as defence but was not seen. Replaced through `updatedMCPToolOutput`; the container type is not enforced by the host |
 
 A shaped result replaces only the text field (`file.content`, `content` or `stdout`) and keeps every other field. Claude Code ignores a replacement that does not match the tool's schema, so the offline contract checks that no field is lost.
 

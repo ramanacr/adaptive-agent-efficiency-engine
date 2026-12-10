@@ -85,17 +85,25 @@ Output of a search in one file has no paths (`12:text` lines, from the Grep tool
 
 ### 3.3 Everything else
 
-All other tool results pass through unchanged. AAES never changes tool input, and never changes Edit, Write or other tool results.
+All other tool results pass through unchanged, except large MCP results when you turn MCP shaping on (section 3.5). AAES never changes tool input, and never changes Edit, Write or other tool results.
 
 ### 3.4 Shadow mode
 
-Shadow mode lets you measure a shaping family on your own work without any risk. For each family in the `shadow` list (`"read"`, `"search"`), AAES computes the shaped output and records its size, but the agent gets the original output. The event has the action `shadow`, and `aaes report` shows a "Shadow mode" section with the tokens that shaping would have saved, also cost-weighted (section 6.3).
+Shadow mode lets you measure a shaping family on your own work without any risk. For each family in the `shadow` list (`"read"`, `"search"`, `"mcp"`), AAES computes the shaped output and records its size, but the agent gets the original output. The event has the action `shadow`, and `aaes report` shows a "Shadow mode" section with the tokens that shaping would have saved, also cost-weighted (section 6.3).
 
 ```json
 {"shadow": ["read"]}
 ```
 
 Shadow mode wins over `read_shaping`. The agent sees everything, so there are no follow-ups: the shadow saving is an upper bound. To measure follow-ups, turn the family on for real.
+
+### 3.5 Large MCP results (prototype, off by default)
+
+The agent cannot pipe or range an MCP tool result, so a large one enters the context whole. With `"mcp_shaping": true` (or a list of servers, such as `["codegraph"]`; a server is the part of the tool name between `mcp__` and the next `__`, so a server provided by a plugin is named `plugin_<plugin>_<server>`, as in `["plugin_demo_codegraph"]`), AAES shortens MCP results above `mcp_threshold_tokens`: JSON keeps its structure with arrays, objects and strings cut and each cut marked `[aaes]` with exact counts; text keeps its first lines plus the line numbers of the omitted Markdown headings. The full result is stored under a handle (`aaes show <handle>`). Errors, small results and non-text content (images, resources) pass through.
+
+Claude Code itself saves MCP results above about 25k tokens to a file and shows the agent only a notice (AAES passes that through as `host_truncated`), so MCP shaping acts on results between `mcp_threshold_tokens` and that cap.
+
+This is a prototype: its hook surface was checked on Claude Code 2.1.330, but its saving on real work has not been measured yet. Try it in shadow mode first (`"shadow": ["mcp"]`). After you change either setting, run `aaes init` again: it routes MCP tools (`mcp__*`) to the hook only when MCP shaping or its shadow mode is on. Design and open checks: `docs/design/mcp-output-shaping.md`.
 
 ## 4. How the agent learns about AAES
 
@@ -290,7 +298,16 @@ Put an optional `config.json` in the data folder. Missing keys keep their defaul
 | Key | Default | Meaning |
 |---|---|---|
 | `read_shaping` | false | Shape large whole-file reads (section 3.1) |
-| `shadow` | `[]` | Families in shadow mode: `"read"`, `"search"` (section 3.4) |
+| `shadow` | `[]` | Families in shadow mode: `"read"`, `"search"`, `"mcp"` (section 3.4) |
+| `mcp_shaping` | false | Shape large MCP results: `true`, `false` or a list of server names (section 3.5, prototype) |
+| `mcp_threshold_tokens` | 3000 | Shape MCP results at or above this size |
+| `mcp_target_tokens` | 1500 | Tighten JSON limits until a shaped MCP result is under this size |
+| `mcp_max_array_items` | 20 | Array items kept in the first JSON pass |
+| `mcp_max_string_bytes` | 600 | String bytes kept in the first JSON pass |
+| `mcp_max_object_keys` | 50 | Object keys kept in the first JSON pass |
+| `mcp_max_depth` | 8 | Nesting levels kept in the first JSON pass |
+| `mcp_min_saving` | 0.3 | Pass an MCP result through unless shaping saves this share (0–0.9) |
+| `mcp_text_head_bytes` | 3600 | Verbatim head of long MCP text |
 | `read_threshold_tokens` | 2000 | Shape whole-file reads above this size (when `read_shaping` is on) |
 | `head_lines` | 40 | Verbatim lines at the start of a shaped read |
 | `search_threshold_tokens` | 1500 | Shape search results above this size |
@@ -327,7 +344,7 @@ Different repos need different settings. For example, read shaping can pay off i
 
 - The key is the repo's root folder. Case and `/` or `\` do not matter.
 - A tool call uses the override whose root is its working folder or the closest folder above it. In the example, `D:/Work/big-app/docs` wins over `D:/Work/big-app` for calls in `docs`.
-- An override accepts these keys: `read_shaping`, `shadow`, `read_threshold_tokens`, `head_lines`, `search_threshold_tokens`, `search_max_lines_per_file` and `search_min_parsed`. Keys that you leave out keep the global value.
+- An override accepts these keys: `read_shaping`, `shadow`, `mcp_shaping`, `read_threshold_tokens`, `head_lines`, `search_threshold_tokens`, `search_max_lines_per_file`, `search_min_parsed` and the `mcp_*` size keys. Keys that you leave out keep the global value.
 - Events from a repo with an override carry the override's key. `aaes report` then shows that repo in its own table (section 6.6). An empty override (`{}`) changes nothing, so use it to get the per-repo numbers only.
 - `aaes replay` uses the same overrides, so you can see the effect of a threshold before you change it in the live hook.
 

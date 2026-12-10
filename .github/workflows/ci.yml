@@ -63,7 +63,7 @@ jobs:
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest detect --source /repo --redact --no-banner
 
   bench-python:
-    # Benchmark analysis scripts under bench/ (standard library only). Oldest supported
+    # Benchmark analysis scripts under bench/ and the M3 MCP probe (standard library only). Oldest supported
     # Python on Linux, latest on Windows, where cp1252 consoles break careless output.
     name: bench python (${{ matrix.os }}, ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
@@ -81,3 +81,4 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s bench/pilot -p "test_*.py" -v
+      - run: python -m unittest discover -s spikes/mcp-probe -p "test_*.py" -v

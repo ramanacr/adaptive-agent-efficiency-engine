@@ -10,6 +10,9 @@ pub const MARK: &str = "--by-aaes-init";
 pub const TOKEN_VAR: &str = "AAES_HOOK_TOKEN";
 /// Only the tools AAES shapes pay the hook cost (M1 spike decision).
 pub const MATCHER: &str = "Read|Grep|Bash|PowerShell";
+/// [`MATCHER`] plus every MCP tool, used only when `config.json` turns MCP shaping (or its
+/// shadow mode) on, so MCP calls pay no hook cost otherwise.
+pub const MATCHER_WITH_MCP: &str = "^(Read|Grep|Bash|PowerShell|mcp__.*)$";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -81,7 +84,9 @@ fn http_hook(port: u16) -> Value {
 }
 
 /// Our hook groups per event.
-pub fn our_hooks(mode: Mode, exe: &str, port: u16) -> Vec<(&'static str, Value)> {
+/// `mcp` also routes MCP tools (`mcp__*`) to the PostToolUse hook.
+pub fn our_hooks(mode: Mode, exe: &str, port: u16, mcp: bool) -> Vec<(&'static str, Value)> {
+    let matcher = if mcp { MATCHER_WITH_MCP } else { MATCHER };
     match mode {
         Mode::Http => vec![
             (
@@ -90,7 +95,7 @@ pub fn our_hooks(mode: Mode, exe: &str, port: u16) -> Vec<(&'static str, Value)>
             ),
             (
                 "PostToolUse",
-                json!({ "matcher": MATCHER, "hooks": [http_hook(port)] }),
+                json!({ "matcher": matcher, "hooks": [http_hook(port)] }),
             ),
             ("PreCompact", json!({ "hooks": [http_hook(port)] })),
             ("PostCompact", json!({ "hooks": [http_hook(port)] })),
@@ -102,7 +107,7 @@ pub fn our_hooks(mode: Mode, exe: &str, port: u16) -> Vec<(&'static str, Value)>
             ),
             (
                 "PostToolUse",
-                json!({ "matcher": MATCHER, "hooks": [command_hook(exe, "hook", 10)] }),
+                json!({ "matcher": matcher, "hooks": [command_hook(exe, "hook", 10)] }),
             ),
             (
                 "PreCompact",
@@ -156,7 +161,7 @@ pub fn strip_ours(settings: &mut Value) -> usize {
 }
 
 /// Install our hooks (replacing any previous AAES entries).
-pub fn apply(settings: &mut Value, mode: Mode, exe: &str, port: u16, token: &str) {
+pub fn apply(settings: &mut Value, mode: Mode, exe: &str, port: u16, token: &str, mcp: bool) {
     strip_ours(settings);
     if !settings.is_object() {
         *settings = json!({});
@@ -166,7 +171,7 @@ pub fn apply(settings: &mut Value, mode: Mode, exe: &str, port: u16, token: &str
     if !hooks.is_object() {
         *hooks = json!({});
     }
-    for (event, group) in our_hooks(mode, exe, port) {
+    for (event, group) in our_hooks(mode, exe, port, mcp) {
         let arr = hooks
             .as_object_mut()
             .expect("object")
@@ -251,7 +256,14 @@ mod tests {
     #[test]
     fn apply_http_keeps_user_hooks_and_order() {
         let mut s = user_settings();
-        apply(&mut s, Mode::Http, "C:/tools/aaes.exe", 47830, "tok123");
+        apply(
+            &mut s,
+            Mode::Http,
+            "C:/tools/aaes.exe",
+            47830,
+            "tok123",
+            false,
+        );
         let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
         assert_eq!(keys, vec!["model", "hooks", "env"], "key order preserved");
         let post = s["hooks"]["PostToolUse"].as_array().unwrap();
@@ -281,8 +293,8 @@ mod tests {
     fn reapply_is_idempotent_and_uninstall_restores() {
         let original = user_settings();
         let mut s = original.clone();
-        apply(&mut s, Mode::Http, "aaes", 1, "t");
-        apply(&mut s, Mode::Command, "aaes", 1, "t");
+        apply(&mut s, Mode::Http, "aaes", 1, "t", false);
+        apply(&mut s, Mode::Command, "aaes", 1, "t", false);
         assert_eq!(
             s["hooks"]["PostToolUse"].as_array().unwrap().len(),
             2,
@@ -306,6 +318,7 @@ mod tests {
             "\"C:/Program Files/aaes/aaes.exe\"",
             2,
             "t",
+            false,
         );
         assert!(s["hooks"]["PreCompact"].is_array());
         strip_ours(&mut s);
@@ -322,5 +335,17 @@ mod tests {
             exe_for_command(Path::new(r"C:\Program Files\aaes\aaes.exe")),
             "\"C:/Program Files/aaes/aaes.exe\""
         );
+    }
+
+    #[test]
+    fn mcp_matcher_only_when_asked() {
+        let mut s = json!({});
+        apply(&mut s, Mode::Command, "aaes", 1, "t", false);
+        assert_eq!(s["hooks"]["PostToolUse"][0]["matcher"], MATCHER);
+        apply(&mut s, Mode::Command, "aaes", 1, "t", true);
+        let post = s["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post.len(), 1, "re-running init replaces our entry");
+        assert_eq!(post[0]["matcher"], MATCHER_WITH_MCP);
+        assert_eq!(strip_ours(&mut s), 4);
     }
 }

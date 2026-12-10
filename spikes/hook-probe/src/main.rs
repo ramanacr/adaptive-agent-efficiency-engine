@@ -13,6 +13,13 @@
 //! With `--replace`, the main text field of the tool response (`content`/`stdout`/…, or the longest
 //! string) is replaced by a marker. The rest of the response object is kept, so the replacement
 //! matches the tool's output shape.
+//!
+//! M3 (MCP live checks, `docs/spikes/M3-mcp-live-checks.md`): with `--replace`, MCP tool results
+//! (`mcp__*`) are replaced too, with the marker `AAES-MCP-<KEY>-7731`, returned under the output key
+//! chosen by `--mcp-key mcp|tool|both` (`updatedMCPToolOutput`, `updatedToolOutput`, or both;
+//! default both). `--mcp-string` returns the marker as a plain string instead, whatever the original
+//! container (L3: is a replacement of another type ignored?). The log also records the hook's
+//! `transcript_path`.
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -31,6 +38,10 @@ struct Opts {
     replace: bool,
     port: u16,
     token: String,
+    /// Output key(s) for MCP replacements: `mcp`, `tool` or `both`.
+    mcp_key: String,
+    /// Replace an MCP result with a bare string (wrong container type on purpose).
+    mcp_string: bool,
 }
 
 fn parse_args() -> (String, Opts) {
@@ -41,6 +52,8 @@ fn parse_args() -> (String, Opts) {
         replace: false,
         port: 47_731,
         token: std::env::var("HOOK_PROBE_TOKEN").unwrap_or_default(),
+        mcp_key: "both".into(),
+        mcp_string: false,
     };
     let mut i = 2;
     while i < args.len() {
@@ -57,6 +70,16 @@ fn parse_args() -> (String, Opts) {
                 i += 1;
             }
             "--replace" => o.replace = true,
+            "--mcp-string" => o.mcp_string = true,
+            "--mcp-key" => {
+                o.mcp_key = args.get(i + 1).cloned().unwrap_or_default();
+                // A typo would silently replace nothing and read as "this key does not work".
+                if !matches!(o.mcp_key.as_str(), "mcp" | "tool" | "both") {
+                    eprintln!("hook-probe: --mcp-key must be mcp, tool or both");
+                    std::process::exit(2);
+                }
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
@@ -173,6 +196,28 @@ fn handle(input: &Value, o: &Opts, mode: &str, received_ms: u128) -> Value {
         }
     }
 
+    if event == "PostToolUse" && o.replace && tool.starts_with("mcp__") {
+        let mut resp = input["tool_response"].clone();
+        if let Some((path, len)) = pick(&resp) {
+            let key = o.mcp_key.to_ascii_uppercase();
+            let text = format!("AAES-MCP-{key}-7731 tool={tool} original_chars={len}");
+            if o.mcp_string {
+                resp = Value::String(text);
+            } else {
+                set_at(&mut resp, &path, Value::String(text));
+            }
+            replaced = Some(path_string(&path));
+            let mut h = json!({ "hookEventName": "PostToolUse" });
+            if matches!(o.mcp_key.as_str(), "mcp" | "both") {
+                h["updatedMCPToolOutput"] = resp.clone();
+            }
+            if matches!(o.mcp_key.as_str(), "tool" | "both") {
+                h["updatedToolOutput"] = resp;
+            }
+            out = json!({ "hookSpecificOutput": h });
+        }
+    }
+
     let mut rec = Map::new();
     rec.insert("ts_ms".into(), json!(received_ms));
     rec.insert("mode".into(), json!(mode));
@@ -193,6 +238,7 @@ fn handle(input: &Value, o: &Opts, mode: &str, received_ms: u128) -> Value {
     );
     rec.insert("tool_use_id".into(), input["tool_use_id"].clone());
     rec.insert("duration_ms".into(), input["duration_ms"].clone());
+    rec.insert("transcript_path".into(), input["transcript_path"].clone());
     if event == "PostToolUse" {
         rec.insert("response_shape".into(), shape(&input["tool_response"]));
     }
@@ -279,7 +325,9 @@ fn main() {
         "cmd" => run_cmd(&o),
         "serve" => serve(&o),
         _ => {
-            eprintln!("usage: hook-probe cmd|serve --log <file> [--replace] [--port <n>]");
+            eprintln!(
+                "usage: hook-probe cmd|serve --log <file> [--replace] [--mcp-key mcp|tool|both] [--mcp-string] [--port <n>]"
+            );
             std::process::exit(2);
         }
     }
@@ -304,6 +352,8 @@ mod tests {
             replace: true,
             port: 0,
             token: String::new(),
+            mcp_key: "both".into(),
+            mcp_string: false,
         };
         let out = handle(&input, &o, "test", 0);
         let resp = &out["hookSpecificOutput"]["updatedToolOutput"];
@@ -332,6 +382,8 @@ mod tests {
             replace: true,
             port: 0,
             token: String::new(),
+            mcp_key: "both".into(),
+            mcp_string: false,
         };
         let out = handle(&input, &o, "test", 0);
         assert!(
@@ -339,6 +391,65 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with(MARKER)
+        );
+    }
+
+    #[test]
+    fn mcp_result_replaced_under_the_chosen_key_and_shape_kept() {
+        let input = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp__probe__big_json",
+            "tool_response": [{"type": "text", "text": "a long original"}]
+        });
+        for (key, mcp, tool) in [
+            ("mcp", true, false),
+            ("tool", false, true),
+            ("both", true, true),
+        ] {
+            let o = Opts {
+                log: std::env::temp_dir()
+                    .join("hp-test-mcp.jsonl")
+                    .display()
+                    .to_string(),
+                replace: true,
+                port: 0,
+                token: String::new(),
+                mcp_key: key.into(),
+                mcp_string: false,
+            };
+            let h = &handle(&input, &o, "test", 0)["hookSpecificOutput"];
+            assert_eq!(!h["updatedMCPToolOutput"].is_null(), mcp, "{key}");
+            assert_eq!(!h["updatedToolOutput"].is_null(), tool, "{key}");
+            let new = if mcp {
+                &h["updatedMCPToolOutput"]
+            } else {
+                &h["updatedToolOutput"]
+            };
+            assert_eq!(new[0]["type"], "text");
+            let text = new[0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("AAES-MCP-{}-7731", key.to_uppercase())),
+                "{text}"
+            );
+        }
+        // A plain-string result is replaced whole.
+        let s = json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__p__t", "tool_response": "orig"});
+        let o = Opts {
+            log: std::env::temp_dir()
+                .join("hp-test-mcp.jsonl")
+                .display()
+                .to_string(),
+            replace: true,
+            port: 0,
+            token: String::new(),
+            mcp_key: "both".into(),
+            mcp_string: false,
+        };
+        assert!(
+            handle(&s, &o, "test", 0)["hookSpecificOutput"]["updatedToolOutput"]
+                .as_str()
+                .unwrap()
+                .starts_with("AAES-MCP-BOTH")
         );
     }
 }

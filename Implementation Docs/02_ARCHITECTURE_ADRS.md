@@ -12,6 +12,8 @@
 | 0.7 | 2026-11-05 | Added ADR-024 (web-search admission control, PROPOSED): session-scoped result cache, single-flight, global pacing, adaptive rate with circuit breaker, optional redirect to a user-installed search tool. Gated on `aaes mine` evidence and a hook spike. |
 | 0.8 | 2026-11-11 | Added ADR-025 (tool-definition overhead, PROPOSED): measure the fixed prompt prefix and unused MCP servers or plugins with an opt-in, read-only `aaes mine --tools`, and advise the user. Request rewriting through an API proxy and automatic settings changes are rejected. |
 | 0.9 | 2026-11-11 | **ADR-025 accepted** after its spike: Claude Code 2.1.304+ writes the exact request prefix to the transcript (`api-request-shape`), so `aaes mine --tools` measures it from the text; the entry gate is met on the maintainer's history. The configured set comes from the prefix itself, not from settings files. |
+| 0.10 | 2026-12-10 | Added ADR-026 (MCP output shaping through the `PostToolUse` hook, PROPOSED): loss-aware shortening of large MCP results behind a default-off option, ahead of the MCP proxy. Gated on live checks of the hook surface for `mcp__*` tools. |
+| 0.11 | 2026-12-10 | M3 live checks L1–L6 A on Claude Code 2.1.330 (`docs/spikes/M3-mcp-live-checks.md`): ADR-002 hook table extended to MCP tools (`updatedMCPToolOutput`). ADR-026 stays PROPOSED: its hook-surface checks pass; the shadow-mode and on-mode gates (L6 B) remain. |
 
 ## Reference architecture
 ```
@@ -62,7 +64,7 @@ Offline:  transcript miner (M-1) · improvement lab -> replay -> policy gate -> 
 Observed hook surfaces (confirmed for Claude Code 2.1.233 by the M1 spike, `docs/spikes/M1-hook-spike.md`; re-verify per pinned version):
 | Agent | Rewrite input | Replace output | Lifecycle signals |
 |---|---|---|---|
-| Claude Code | `PreToolUse` → `updatedInput` | `PostToolUse` → `updatedToolOutput`: **confirmed for Read (`file.content`), Grep (`content`), Bash/PowerShell (`stdout`)**, including inside sub-agents. A value that doesn't match the shape is silently ignored | `SessionStart.source`, `PreCompact`/`PostCompact`, `PostToolBatch`, `transcript_path` |
+| Claude Code | `PreToolUse` → `updatedInput` | `PostToolUse` → `updatedToolOutput`: **confirmed for Read (`file.content`), Grep (`content`), Bash/PowerShell (`stdout`)**, including inside sub-agents. A value that doesn't match the shape is silently ignored. MCP tools (`mcp__*`, Claude Code 2.1.330, M3 live checks): `updatedMCPToolOutput` and `updatedToolOutput` each replace the result, main thread and sub-agents; AAES uses `updatedMCPToolOutput`. The container type is not enforced for MCP. Errors fire only `PostToolUseFailure`. Results above the host cap (~25k tokens) reach the hook as a short notice | `SessionStart.source`, `PreCompact`/`PostCompact`, `PostToolBatch`, `transcript_path` |
 | Codex CLI | No (deny only) | No (`updatedMCPToolOutput` rejected) | Bash only; hooks fail open |
 
 ## ADR-003 — Session physical namespaces (ACCEPT, scope clarified by ADR-013)
@@ -345,3 +347,13 @@ Session: CREATED -> ACTIVE -> IDLE -> SUSPENDED -> CLOSED -> EXPIRED. Closed ses
 - Provider caching changes true economics: reconcile usage; use the cache-aware cost model; don't equate text compression with money saved.
 - **Web-search rate limits and retry storms**: ADR-024 (dedupe, pacing, adaptive rate and breaker). AAES never raises upstream limits and makes no network calls of its own.
 - **Cached web content as an injection vector or a stale answer**: untrusted-content delimiters, session scope by default, TTL, spike gate (ADR-024; A13 in `06_THREAT_MODEL.md`).
+
+## ADR-026 — MCP output shaping through the PostToolUse hook (PROPOSED v0.10)
+**Context:** the M2 study found that current models limit their own shell and file output (piped test and build output, ranged reads), so the M1 shapers have little to cut. MCP results cannot be piped or ranged by the model: a large one (a code-graph answer, around 10k tokens) enters the context whole. ADR-002 puts the MCP proxy third in adapter order; Claude Code's `PostToolUse` hook already sees MCP tool results.
+**Options considered:**
+1. **MCP proxy** (FUN-001): AAES sits between Claude Code and each server. Works for any MCP client, but needs per-server configuration, a long-running process and schema/error fidelity work. Kept as the separate M3 item.
+2. **`PostToolUse` replacement (chosen for the prototype):** reuses the hook, the handle store and the event log. Claude Code only; no new process.
+**Decision (PROPOSED):** shape large MCP results in the existing hook, behind `mcp_shaping` (default off; `true` or a server list). JSON keeps its structure (arrays, objects and strings cut, deep nesting summarised, every cut marked `[aaes]` with exact counts, limits tightened until a target size); text keeps its head plus a heading outline with line numbers. The full original is always stored under an `aaes show` handle. Errors, small results, non-text content and unknown payload shapes pass through. `aaes init` routes `mcp__*` to the hook only when the option or its shadow mode is on. Design: `docs/design/mcp-output-shaping.md`.
+**Gate to ACCEPT:** the live checks in that note (which output key replaces MCP output in main and sub-agent contexts, the payload shape, host truncation, errors; **met on Claude Code 2.1.330**, see `docs/spikes/M3-mcp-live-checks.md`), then shadow-mode data showing a material saving on real MCP-heavy work, then an on-mode measurement whose follow-up (`aaes show`) cost keeps the net saving positive (MET-015).
+**Scope found live:** Claude Code caps MCP results at about 25k tokens (saving the rest to a file the model reads with `Read`/`Grep`), so this shaping acts only on results between `mcp_threshold_tokens` and that cap.
+**Tradeoffs:** the first items of a JSON array are not always the most relevant; the model may need a follow-up call to `aaes show`, which costs a request; a Claude Code change to the MCP payload makes AAES pass through (fail open, schema-drift warning).
