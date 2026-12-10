@@ -176,12 +176,12 @@
     },
     {
       "name": "mcp_host_cap_notice",
-      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic); over the host cap (~25k tokens) the hook gets only a ~1.2 KB notice; wording synthetic around the observed phrase",
+      "observed": "2.1.330 (M3 live checks L2, L4, L5; content synthetic); over the host cap (~25k tokens) the hook gets only this ~1.2 KB notice, a plain string on PostToolUse (not an error despite its 'Error:' start); observed wording, synthetic numbers and path",
       "event": {
         "hook_event_name": "PostToolUse", "session_id": "c-mcp-cap", "cwd": "/repo",
         "tool_name": "mcp__example__tool",
         "tool_input": { "query": "compute" },
-        "tool_response": "Error: MCP tool \"example__tool\" response (27,480 tokens) exceeds maximum allowed tokens (25,000). The full output has been saved to /home/user/.claude/projects/-repo/tool-results/mcp-example-tool-1.txt. Use Read with offset and limit, or Grep, to inspect it."
+        "tool_response": "Error: result (65,945 characters across 1,812 lines) exceeds maximum allowed tokens. Output has been saved to /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt.\nFormat: Plain text\n- For targeted searches (find a line, locate a string): use grep on the file directly.\n- For analysis or summarization that requires reading the full content: read /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt in chunks of ~400 lines using offset/limit until you have read 100% of it.\n- If the Agent tool is available, do this inside a subagent so the full output stays out of your main context. Give it the instruction above verbatim, and be explicit about what it must return — e.g. \"Read /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt in chunks of ~400 lines using offset/limit until you have read all 1,812 lines, then summarize and quote any key findings verbatim.\" A vague \"summarize this\" may lose detail."
       },
       "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "host_truncated" } }
     },

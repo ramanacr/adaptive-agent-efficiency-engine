@@ -932,7 +932,8 @@ mod tests {
 
     #[test]
     fn host_cap_notice_passes_through_as_host_truncated() {
-        let notice = "Error: result (27,480 tokens) exceeds maximum allowed tokens (25,000). Output has been saved to /home/user/.claude/projects/p/tool-results/mcp-example-1.txt. Use Read or Grep on that file.";
+        // Claude Code 2.1.330 wording (synthetic numbers and path).
+        let notice = "Error: result (65,945 characters across 1,812 lines) exceeds maximum allowed tokens. Output has been saved to /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt.\nFormat: Plain text\n- For targeted searches (find a line, locate a string): use grep on the file directly.\n- For analysis or summarization that requires reading the full content: read /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt in chunks of ~400 lines using offset/limit until you have read 100% of it.\n- If the Agent tool is available, do this inside a subagent so the full output stays out of your main context. Give it the instruction above verbatim, and be explicit about what it must return — e.g. \"Read /home/user/.claude/projects/-repo/c-mcp-cap/tool-results/mcp-example-tool-1765360000000-k3x9qa.txt in chunks of ~400 lines using offset/limit until you have read all 1,812 lines, then summarize and quote any key findings verbatim.\" A vague \"summarize this\" may lose detail.";
         let low = ShapeConfig {
             mcp_threshold_tokens: 1,
             ..cfg()
