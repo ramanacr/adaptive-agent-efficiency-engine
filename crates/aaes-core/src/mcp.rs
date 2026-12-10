@@ -191,6 +191,11 @@ fn serialized_result(s: &str) -> Option<Value> {
         return None;
     }
     let v: Value = serde_json::from_str(s).ok()?;
+    // Unwrapping re-serializes the whole wrapper (`structuredContent`, `_meta` included): only
+    // when every number writes back exactly. Otherwise the string is shaped as it stands.
+    if !numbers_round_trip(s, &v) {
+        return None;
+    }
     const BLOCK_TYPES: &[&str] = &["text", "image", "audio", "resource", "resource_link"];
     const WRAPPER_KEYS: &[&str] = &["content", "isError", "structuredContent", "_meta"];
     let is_block = |b: &Value| {
@@ -1071,6 +1076,20 @@ mod tests {
             (v["id"].clone(), v["f"].clone(), v["neg"].clone()),
             (json!(42), json!(1.5), json!(-7))
         );
+    }
+
+    #[test]
+    fn a_wrapper_with_odd_numbers_is_not_unwrapped() {
+        let md = markdown(30);
+        let wrapper = format!(
+            "{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{{\"price\":1.10,\"id\":123456789012345678901234}}}}",
+            serde_json::to_string(&md).unwrap()
+        );
+        let s = shape_response(&json!(wrapper), &cfg(), H).unwrap();
+        // Shaped as the string it is (text), not unwrapped and re-serialized.
+        assert_eq!(s.format, Format::Text);
+        assert_eq!(s.raw, wrapper);
+        assert!(!s.text.contains("1.2345678901234567e+23"));
     }
 
     #[test]

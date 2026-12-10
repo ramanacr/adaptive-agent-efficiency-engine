@@ -62,7 +62,9 @@ into a string. An `isError` inside it still passes through. It counts as a seria
 if every element is a known content block and, for an object, `content` is a non-empty block
 array and the object has no keys besides `content`, `isError`, `structuredContent` and `_meta`.
 Anything else, such as a tool's JSON array whose items have their own `type` field, or a tool's
-object that happens to have a `content` key, is treated as ordinary JSON.
+object that happens to have a `content` key, is treated as ordinary JSON. A wrapper whose numbers would not
+write back exactly (see section 4) is not unwrapped either, since unwrapping re-serializes all
+its fields: it is shaped as the string it is.
 
 Multiple text blocks are joined with newlines and replaced by one block (the first block's other
 fields, such as `annotations`, are kept). The container type is kept: a string stays a string,
