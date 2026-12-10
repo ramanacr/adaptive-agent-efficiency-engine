@@ -1,5 +1,5 @@
 {
-  "about": "Hook inputs in the shapes Claude Code sends, with synthetic content. Field sets come from tool results observed in Claude Code 2.1.209 to 2.1.321 (transcript toolUseResult has the same shape as the hook's tool_response). Placeholders: {{BIG_TS}} large TypeScript file, {{GREP}} large grep output, {{SMALL}} small text. Checked by crates/aaes-runtime/tests/payload_contract.rs. See docs/COMPATIBILITY.md.",
+  "about": "Hook inputs in the shapes Claude Code sends, with synthetic content. Field sets come from tool results observed in Claude Code 2.1.209 to 2.1.321 (transcript toolUseResult has the same shape as the hook's tool_response). Placeholders: {{BIG_TS}} large TypeScript file, {{GREP}} large grep output, {{SMALL}} small text, {{MCP_JSON}} large JSON MCP result, {{MCP_TEXT}} large Markdown MCP result. The mcp_* cases are synthetic and run with mcp_shaping on. Checked by crates/aaes-runtime/tests/payload_contract.rs. See docs/COMPATIBILITY.md.",
   "cases": [
     {
       "name": "read_whole_large",
@@ -140,6 +140,72 @@
         "hook_event_name": "SessionStart", "session_id": "c-start", "cwd": "/repo", "source": "startup"
       },
       "expect": { "replaced": false, "context": true, "event": null }
+    },
+    {
+      "name": "mcp_blocks_json_large",
+      "observed": "synthetic: MCP result shapes not yet confirmed on a live Claude Code (docs/design/mcp-output-shaping.md, L2)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-blocks", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{MCP_JSON}}" }]
+      },
+      "expect": { "replaced": true, "event": { "kind": "mcp", "action": "shaped", "reason": "json" } }
+    },
+    {
+      "name": "mcp_call_tool_result_text_large",
+      "observed": "synthetic: MCP result shapes not yet confirmed on a live Claude Code (docs/design/mcp-output-shaping.md, L2)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-result", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": { "content": [{ "type": "text", "text": "{{MCP_TEXT}}" }], "isError": false }
+      },
+      "expect": { "replaced": true, "event": { "kind": "mcp", "action": "shaped", "reason": "text" } }
+    },
+    {
+      "name": "mcp_string_json_large",
+      "observed": "synthetic: MCP result shapes not yet confirmed on a live Claude Code (docs/design/mcp-output-shaping.md, L2)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-string", "cwd": "/repo",
+        "tool_name": "mcp__plugin_demo_example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": "{{MCP_JSON}}"
+      },
+      "expect": { "replaced": true, "event": { "kind": "mcp", "action": "shaped", "reason": "json" } }
+    },
+    {
+      "name": "mcp_error",
+      "observed": "synthetic: MCP result shapes not yet confirmed on a live Claude Code (docs/design/mcp-output-shaping.md, L2)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-error", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": { "content": [{ "type": "text", "text": "{{MCP_JSON}}" }], "isError": true }
+      },
+      "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "error" } }
+    },
+    {
+      "name": "mcp_small",
+      "observed": "synthetic: MCP result shapes not yet confirmed on a live Claude Code (docs/design/mcp-output-shaping.md, L2)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-small", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{SMALL}}" }]
+      },
+      "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "small" } }
+    },
+    {
+      "name": "mcp_image",
+      "observed": "synthetic: MCP result shapes not yet confirmed on a live Claude Code (docs/design/mcp-output-shaping.md, L2)",
+      "event": {
+        "hook_event_name": "PostToolUse", "session_id": "c-mcp-image", "cwd": "/repo",
+        "tool_name": "mcp__example__tool",
+        "tool_input": { "query": "compute" },
+        "tool_response": [{ "type": "text", "text": "{{MCP_TEXT}}" }, { "type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png" }]
+      },
+      "expect": { "replaced": false, "event": { "kind": "mcp", "action": "pass", "reason": "non_text" } }
     }
   ]
 }

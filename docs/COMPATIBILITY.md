@@ -24,6 +24,7 @@ The Claude desktop app has its own copy of Claude Code. Its version can be newer
 | Read | `file_path`, `offset`, `limit` | `type`, `file.content`, `file.numLines`, `file.startLine`, `file.totalLines`, `file.truncatedByTokenCap` |
 | Grep | `path`, `-A`, `-B`, `-C` | `mode`, `content`, `filenames`, `numFiles` |
 | Bash, PowerShell | `command` | `stdout`, `stderr`, `interrupted`, `isImage`, `persistedOutputPath` |
+| `mcp__*` (prototype, off by default; **not yet observed live**) | none | the whole `tool_response`: a string, an array of content blocks (`type`, `text`), or an object with `content` and `isError` |
 
 A shaped result replaces only the text field (`file.content`, `content` or `stdout`) and keeps every other field. Claude Code ignores a replacement that does not match the tool's schema, so the offline contract checks that no field is lost.
 

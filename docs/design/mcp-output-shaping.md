@@ -1,0 +1,155 @@
+# MCP output shaping (M3 prototype)
+
+Status: **prototype, off by default.** Decision record: ADR-026 (PROPOSED) in
+`Implementation Docs/02_ARCHITECTURE_ADRS.md`. Roadmap item: M3, "MCP output shaping".
+
+## 1. Why MCP, and why now
+
+The M2 study (`Implementation Docs/03_BENCHMARK_PLAN.md`, from "Larger-file corpus" to "Older and
+smaller models, checked (2026-12-10)") found that current models limit their own shell and file
+output: they pipe test and build output through `tail` or `grep`, and read chosen line ranges. So
+Read/Grep/Bash shaping has little left to cut.
+
+MCP results are different. The model cannot pipe, range or `tail` an MCP result: whatever the
+server returns enters the context whole. A code-graph server, for example, can return around 10k
+tokens per call. That makes MCP output the most promising source that remains, and the one where
+the model has no way to help itself.
+
+## 2. Scope
+
+In scope: results of MCP tools that Claude Code calls (`mcp__<server>__<tool>`, plugin servers
+`mcp__plugin_<plugin>_<server>__<tool>`), replaced through the existing `PostToolUse` hook.
+
+Not in scope: an MCP proxy (FUN-001, separate M3 item), an MCP recovery tool (recovery stays
+`aaes show <handle>` through the shell), Codex (its hooks cannot replace output, ADR-002), and
+`structuredContent` (left untouched, see L7).
+
+## 3. What gets shaped
+
+A result is shaped only if **all** of these hold:
+
+1. `mcp_shaping` covers the server (`true`, or a list that names it). Shadow mode (`"shadow":
+   ["mcp"]`) computes and logs the shaped size for every server, but delivers the original.
+2. The payload has a known shape: a string, an array of content blocks, or a `CallToolResult`
+   object with a `content` array. Anything else passes through with a schema-drift warning.
+3. It is not an error: `isError: true` passes through, however large.
+4. Every content block is a text block. Any image, audio, resource or unknown block makes the
+   whole result pass through, as does text with NUL bytes.
+5. It is large: at least `mcp_threshold_tokens` (default 3000) estimated tokens.
+6. Shaping saves at least `mcp_min_saving` (30%). Otherwise it passes through as `no_gain`.
+7. The full original was stored under a new handle. If the store fails, nothing is cut.
+
+Multiple text blocks are joined with newlines and replaced by one block (the first block's other
+fields, such as `annotations`, are kept). The container type is kept: a string stays a string,
+an array an array, an object keeps all its other fields (`isError`, `_meta`, `structuredContent`).
+
+## 4. How it is shaped (loss-aware, never paraphrased)
+
+The rules follow ADR-005, ADR-012, ADR-022 and ADR-023: nothing is summarised in prose; every cut
+is stated with exact counts; the full original is one command away.
+
+**JSON** (the joined text parses as one object or array):
+
+- Arrays keep their first *N* items (`mcp_max_array_items`, 20), then a marker item
+  `"[aaes] 130 more items, 150 in total"`.
+- Objects keep their first *K* keys (50), then a key `"[aaes] omitted": "12 more keys, 62 in total"`.
+- Strings keep their first *S* bytes (`mcp_max_string_bytes`, 600), cut on a UTF-8 boundary,
+  then `"... [aaes] +1840 bytes"`.
+- Containers deeper than *D* levels (8) become `"[aaes] array of 40 items"` or
+  `"[aaes] object with 6 keys: a, b, c, d, e, ..."`: an outline of what is below.
+- Numbers, booleans and null are never changed.
+- If the result is still above `mcp_target_tokens` (1500), all limits are halved, down to fixed
+  floors (3 items, 80 bytes, 8 keys, depth 3), and the pass is repeated, at most six times.
+- The result is compact JSON (valid, so the model can still reason about its structure), behind a
+  one-line header that gives the original size, the final limits, the marker convention and the
+  handle.
+
+**Text** (anything else):
+
+- The first lines verbatim, up to `mcp_text_head_bytes` (3600, about 1500 tokens). A single line
+  longer than that shows its first bytes.
+- Then an outline: the Markdown headings (`#` to `######`) of the omitted lines, with their line
+  numbers in the full original, so `aaes show <handle> --lines a-b` can fetch a section.
+- A header with the original size and line count and the handle.
+
+Output is deterministic: the same input and config give the same bytes. Object key order is the
+original order in the shipped binary (`serde_json/preserve_order` is enabled by `aaes-cli`).
+
+**Recovery.** Every shaped result names `aaes show <handle>`. The handle stores the joined result
+text verbatim (encrypted at rest, session-scoped, SEC-012/014), so `--lines`, `--grep`, `--head`
+and `--tail` work as for search results. A minified one-line JSON result is one line in the store;
+`--grep` then returns that line whole. A `--json <pointer>` view is a possible follow-up.
+
+## 5. What is never shaped
+
+- Errors (`isError: true`).
+- Small results (below the threshold) and results where shaping saves less than 30%.
+- Non-text content (images, audio, embedded resources), unknown blocks, NUL bytes.
+- Unknown payload shapes (logged as a schema-drift warning, like the other tools).
+- Servers not covered by `mcp_shaping`, and every MCP call while the option is off.
+
+## 6. Fit with the hook contract
+
+- **Routing.** `aaes init` adds `mcp__.*` to the PostToolUse matcher only when `config.json`
+  turns MCP shaping on (globally or in a repo override) or puts `mcp` in shadow mode. Otherwise
+  the matcher is unchanged and MCP calls pay no hook cost. After changing the option, run
+  `aaes init` again.
+- **Off means unchanged.** With the option off, the hook returns `{}` for MCP tools and records
+  nothing, exactly as before. Read/Grep/Bash/PowerShell handling does not change in any mode.
+- **Output key.** The hook returns the replacement in both `updatedMCPToolOutput` (the field
+  Claude Code documents for MCP tools) and `updatedToolOutput` (what AAES uses for built-in
+  tools), with the same value. A key that does not apply is ignored (M1 spike). L1 decides which
+  one to keep.
+- **Events.** Kind `mcp`; reasons `json` / `text` (shaped), `error`, `non_text`, `unknown_shape`,
+  `empty`, `small`, `no_gain`, `store_failed`. The detail holds structural counts only (items,
+  keys, bytes and lines omitted, passes). No result content, query or argument is logged; the
+  tool name is. `aaes report` shows MCP as its own family.
+- **Session guidance** gains one sentence about shortened MCP results when the option is on.
+- **Fail open.** Every failure returns `{}` (the panic guard in `hook::handle_safe` included).
+
+Configuration (`config.json`; every key is also accepted in a repo override):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mcp_shaping` | `false` | `true`, `false`, or a list of server names (`["codegraph"]`) |
+| `shadow` | `[]` | add `"mcp"` for shadow mode |
+| `mcp_threshold_tokens` | 3000 | shape results at or above this size |
+| `mcp_target_tokens` | 1500 | tighten JSON limits until under this size |
+| `mcp_max_array_items` | 20 | first-pass array items |
+| `mcp_max_string_bytes` | 600 | first-pass string bytes |
+
+## 7. Live checks still needed (pinned Claude Code version)
+
+The prototype is built from documentation and synthetic payloads only. Before the option can be
+recommended, run these on a pinned Claude Code (extend `scripts/contract-test.ps1`, as for M1):
+
+- **L1, replacement.** With matcher `mcp__.*`: does `PostToolUse` fire for MCP tools, and does
+  `updatedMCPToolOutput`, `updatedToolOutput` or both replace what the model sees? In the main
+  thread **and inside a sub-agent**. Marker method of the M1 spike.
+- **L2, payload shape.** In what shape does an MCP result reach the hook's `tool_response`
+  (string, content-block array, `CallToolResult` object)? Record it in
+  `tests/contract/payloads.json` with the observed version, replacing the synthetic `mcp_*` cases.
+- **L3, container type.** Is a replacement of a different container type ignored silently (as for
+  built-in tools)? The prototype keeps the type; confirm that is enough.
+- **L4, host truncation.** Large MCP results: does Claude Code already cap or persist them
+  (`MAX_MCP_OUTPUT_TOKENS`, a saved file plus preview, as Bash's `persistedOutputPath`)? If the hook
+  sees only a preview, AAES must pass through as `host_truncated`, as for Bash and Read.
+- **L5, errors.** Does a failing MCP call reach `PostToolUse` with `isError: true`, or
+  `PostToolUseFailure` instead?
+- **L6, recovery use.** Does the model run `aaes show <handle>` on a shaped MCP result, and how
+  often (the follow-up rate)? M2 showed that follow-ups can erase the saving. Run shadow mode first,
+  then on, on real MCP-heavy work; count follow-ups in `aaes report`. Linking an `aaes show` Bash
+  call to the MCP handle it fetched is a follow-up change.
+- **L7, `structuredContent`.** When a result carries both `content` and `structuredContent`, which
+  does the model see? If both, `structuredContent` needs the same treatment.
+- **L8, latency.** Hook latency on MCP calls in HTTP mode (Windows) and command mode.
+- **L9, transcripts.** Does the transcript record the original or the replaced output? This
+  decides whether `aaes mine` and `aaes replay` can measure MCP sizes after shaping.
+
+## 8. Open questions
+
+- Per-tool rules (some servers return JSON where the first items are not the most relevant).
+- Whether compact JSON or indented JSON reads better for the model at the same token cost.
+- A JSON-pointer view in `aaes show`.
+- Thresholds: start from the measured size distribution of MCP results (`aaes mine` per server)
+  rather than the defaults above.

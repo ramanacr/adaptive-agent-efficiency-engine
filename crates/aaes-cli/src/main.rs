@@ -160,7 +160,8 @@ fn init(
     let exe = install::exe_for_command(&std::env::current_exe()?);
     let token = server::token(&rt.home)?;
     let mut s = install::read_settings(&path)?;
-    install::apply(&mut s, mode, &exe, port, &token);
+    let mcp = rt.cfg.mcp_hooked();
+    install::apply(&mut s, mode, &exe, port, &token, mcp);
     if dry_run {
         println!("{}", serde_json::to_string_pretty(&s)?);
         return Ok(());
@@ -182,6 +183,11 @@ fn init(
     );
     if let Some(b) = backup {
         eprintln!("aaes: previous settings backed up to {}", b.display());
+    }
+    if mcp {
+        eprintln!(
+            "aaes: MCP tools (mcp__*) are routed to the hook (mcp_shaping or shadow \"mcp\" in config.json; prototype)."
+        );
     }
     if mode == install::Mode::Http {
         eprintln!(

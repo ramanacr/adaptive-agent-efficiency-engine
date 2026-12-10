@@ -25,6 +25,23 @@ pub struct ShapeConfig {
     /// (chained commands often mix in single-file `grep -n` lines or notices; those are kept
     /// verbatim, in order, after the grouped part).
     pub search_min_parsed: f64,
+    /// MCP results below this many estimated tokens pass through ([`crate::mcp`]).
+    pub mcp_threshold_tokens: usize,
+    /// The MCP shaper tightens its limits until the result fits this many estimated tokens
+    /// (or the limits reach their floor).
+    pub mcp_target_tokens: usize,
+    /// First pass: JSON arrays keep this many items.
+    pub mcp_max_array_items: usize,
+    /// First pass: JSON strings keep this many bytes.
+    pub mcp_max_string_bytes: usize,
+    /// First pass: JSON objects keep this many keys.
+    pub mcp_max_object_keys: usize,
+    /// First pass: JSON nesting below this depth is summarised.
+    pub mcp_max_depth: usize,
+    /// Shape an MCP result only if it saves at least this fraction.
+    pub mcp_min_saving: f64,
+    /// Non-JSON MCP text keeps at most this many bytes of its first lines.
+    pub mcp_text_head_bytes: usize,
 }
 
 impl Default for ShapeConfig {
@@ -40,6 +57,14 @@ impl Default for ShapeConfig {
             search_max_lines_per_file: 20,
             search_min_saving: 0.15,
             search_min_parsed: 0.7,
+            mcp_threshold_tokens: 3_000,
+            mcp_target_tokens: 1_500,
+            mcp_max_array_items: 20,
+            mcp_max_string_bytes: 600,
+            mcp_max_object_keys: 50,
+            mcp_max_depth: 8,
+            mcp_min_saving: 0.3,
+            mcp_text_head_bytes: 3_600,
         }
     }
 }

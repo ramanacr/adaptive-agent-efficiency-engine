@@ -9,6 +9,10 @@
 //!   `additionalContext`.
 //! - Grep (content mode): `content`.
 //! - Bash / PowerShell: `stdout`.
+//! - MCP tools (`mcp__*`, prototype, off by default): **not yet confirmed live**. The shaper
+//!   accepts a string, an array of content blocks or a `CallToolResult` object, and returns the
+//!   same shape in both `updatedMCPToolOutput` and `updatedToolOutput` until a spike shows which
+//!   one Claude Code applies (`docs/design/mcp-output-shaping.md`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -49,7 +53,7 @@ pub fn handle_safe(rt: &Runtime, input: &Value) -> Value {
 }
 
 /// Once-per-session notice so the agent knows how shaped output works (FUN-016). ~100 tokens.
-pub fn session_guidance(read_shaping: bool) -> String {
+pub fn session_guidance(read_shaping: bool, mcp_shaping: bool) -> String {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "aaes".into());
@@ -58,8 +62,13 @@ pub fn session_guidance(read_shaping: bool) -> String {
     } else {
         ""
     };
+    let mcp = if mcp_shaping {
+        " Large MCP results are shortened; each cut is marked [aaes] with exact counts, and the full result is at `aaes show <handle>`."
+    } else {
+        ""
+    };
     format!(
-        "[aaes] Token reducer active (aaes = \"{exe}\").{reads} Large search results are grouped by file with exact totals; capped lines: `aaes show <handle>`. If output looks wrong: `aaes logs --errors`."
+        "[aaes] Token reducer active (aaes = \"{exe}\").{reads} Large search results are grouped by file with exact totals; capped lines: `aaes show <handle>`.{mcp} If output looks wrong: `aaes logs --errors`."
     )
 }
 
@@ -123,10 +132,11 @@ pub fn handle(rt: &Runtime, input: &Value) -> Value {
                 json!({ "session": log::short_hash(session), "source": source, "reset": resets, "guidance": rt.cfg.session_guidance }),
             );
             if rt.cfg.session_guidance {
+                let eff = rt.cfg.for_cwd(input["cwd"].as_str());
                 json!({
                     "hookSpecificOutput": {
                         "hookEventName": "SessionStart",
-                        "additionalContext": session_guidance(rt.cfg.for_cwd(input["cwd"].as_str()).read_shaping),
+                        "additionalContext": session_guidance(eff.read_shaping, eff.mcp_shaping.is_on()),
                     }
                 })
             } else {
@@ -750,8 +760,96 @@ fn post_tool_use(rt: &Runtime, input: &Value, session: &str, ctx: &str, dir: &Pa
             );
             json!({})
         }
+        t if t.starts_with("mcp__") => mcp(&c, session, input),
         _ => json!({}),
     }
+}
+
+/// MCP output shaping (M3 prototype). With `mcp_shaping` off and no `mcp` shadow, returns `{}`
+/// and records nothing, exactly as before the prototype existed.
+fn mcp(c: &Ctx, session: &str, input: &Value) -> Value {
+    use aaes_core::mcp::{self, McpSkip};
+    let server = mcp::server_of(c.tool).unwrap_or_default();
+    let shadow = c.eff.shadow("mcp");
+    if !shadow && !c.eff.mcp_shaping.covers(server) {
+        return json!({});
+    }
+    let handle = store::new_handle();
+    let s = match mcp::shape_response(&input["tool_response"], c.eff.shape, &handle) {
+        Ok(s) => s,
+        Err((skip, bytes)) => {
+            if skip == McpSkip::UnknownShape {
+                shape_warning(c.tool, input);
+            }
+            c.log(
+                "mcp",
+                Action::PassThrough,
+                skip.reason(),
+                bytes,
+                bytes,
+                None,
+                false,
+                json!({ "est_tokens": c.eff.shape.est_tokens(bytes) }),
+            );
+            return json!({});
+        }
+    };
+    let st = s.stats;
+    let detail = json!({
+        "format": s.format.as_str(),
+        "blocks": s.blocks,
+        "est_tokens": s.raw_tokens,
+        "passes": s.passes,
+        "items_omitted": st.items_omitted,
+        "keys_omitted": st.keys_omitted,
+        "strings_cut": st.strings_cut,
+        "bytes_cut": st.bytes_cut,
+        "depth_cut": st.depth_cut,
+        "lines_omitted": st.lines_omitted,
+    });
+    if shadow {
+        // Nothing is stored: the agent gets the whole result.
+        c.log_shadow("mcp", s.raw.len(), s.text.len(), None, detail);
+        return json!({});
+    }
+    if let Err(e) = store::save(&c.rt.home, session, &handle, &s.raw) {
+        log::error(
+            "store",
+            "saving raw MCP result failed; passed through",
+            json!({ "err": e.to_string() }),
+        );
+        // The full result could not be kept retrievable: don't cut it.
+        c.log(
+            "mcp",
+            Action::PassThrough,
+            "store_failed",
+            s.raw.len(),
+            s.raw.len(),
+            None,
+            false,
+            detail,
+        );
+        return json!({});
+    }
+    c.log(
+        "mcp",
+        Action::Shaped,
+        s.format.as_str(),
+        s.raw.len(),
+        s.text.len(),
+        None,
+        false,
+        detail,
+    );
+    // Which key Claude Code applies to MCP tools is a live check (design note, L1); both carry
+    // the same value, and a key that does not apply is ignored.
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "updatedMCPToolOutput": s.replacement,
+            "updatedToolOutput": s.replacement,
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -932,8 +1030,10 @@ mod tests {
             "tool_response": { "stdout": src, "stderr": "", "interrupted": false }
         });
         assert_eq!(handle(&rt, &shell), json!({}));
-        assert!(!session_guidance(false).contains("whole-file"));
-        assert!(session_guidance(true).contains("whole-file"));
+        assert!(!session_guidance(false, false).contains("whole-file"));
+        assert!(session_guidance(true, false).contains("whole-file"));
+        assert!(!session_guidance(false, false).contains("MCP"));
+        assert!(session_guidance(false, true).contains("MCP"));
 
         // config.json can turn it back on.
         std::fs::write(home.join("config.json"), r#"{"read_shaping": true}"#).unwrap();
@@ -1533,6 +1633,139 @@ mod tests {
             json!({})
         );
         assert_eq!(handle(&rt, &Value::Null), json!({}));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn mcp_event(session: &str, tool: &str, response: Value) -> Value {
+        json!({
+            "hook_event_name": "PostToolUse", "session_id": session, "cwd": "/repo",
+            "tool_name": tool, "tool_input": { "query": "compute" },
+            "tool_response": response
+        })
+    }
+
+    /// Synthetic code-graph-like JSON answer, ~20k tokens.
+    fn big_mcp_json(marker: &str) -> String {
+        let items: Vec<Value> = (0..200)
+            .map(|i| json!({
+                "name": format!("Symbol{i}"),
+                "file": format!("src/m{}/f{i}.rs", i % 9),
+                "source": format!("fn s{i}() {{ let k = \"{marker}\"; {} }}", "step(); ".repeat(30)),
+            }))
+            .collect();
+        serde_json::to_string(&json!({ "results": items })).unwrap()
+    }
+
+    fn events_of(home: &Path, session: &str) -> Vec<Value> {
+        std::fs::read_to_string(paths::session_dir(home, session).join("events.jsonl"))
+            .map(|t| {
+                t.lines()
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn mcp_off_by_default_changes_nothing() {
+        let (rt, home) = rt();
+        assert!(!rt.cfg.mcp_shaping.is_on());
+        let raw = big_mcp_json("x");
+        let ev = mcp_event(
+            "m0",
+            "mcp__example__tool",
+            json!([{ "type": "text", "text": raw }]),
+        );
+        assert_eq!(handle(&rt, &ev), json!({}));
+        assert!(events_of(&home, "m0").is_empty(), "no event either");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mcp_shaped_with_recoverable_original_and_content_free_events() {
+        const CANARY: &str = "AKIA_CANARY_mcp_6b2f";
+        let (mut rt, home) = rt();
+        rt.cfg.mcp_shaping = crate::config::McpShaping::Servers(vec!["example".into()]);
+        let raw = big_mcp_json(CANARY);
+        let resp = json!({ "content": [{ "type": "text", "text": raw }], "isError": false });
+        let out = handle(&rt, &mcp_event("m1", "mcp__example__tool", resp.clone()));
+        let h = &out["hookSpecificOutput"];
+        assert_eq!(h["hookEventName"], "PostToolUse");
+        assert_eq!(h["updatedMCPToolOutput"], h["updatedToolOutput"]);
+        let new = &h["updatedMCPToolOutput"];
+        assert_eq!(new["isError"], false, "container fields kept");
+        let text = new["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() < raw.len() / 4,
+            "{} vs {}",
+            text.len(),
+            raw.len()
+        );
+        assert!(text.contains("200 in total"));
+        let handle_str = text
+            .split("aaes show ")
+            .nth(1)
+            .unwrap()
+            .split('`')
+            .next()
+            .unwrap();
+        assert_eq!(
+            store::load(&home, handle_str).as_deref(),
+            Some(raw.as_str())
+        );
+
+        // Another server is not in the list: untouched, no event.
+        assert_eq!(
+            handle(&rt, &mcp_event("m1", "mcp__other__tool", resp.clone())),
+            json!({})
+        );
+        // Errors pass through, with an event.
+        let mut err = resp.clone();
+        err["isError"] = json!(true);
+        assert_eq!(
+            handle(&rt, &mcp_event("m1", "mcp__example__tool", err)),
+            json!({})
+        );
+
+        let ev = events_of(&home, "m1");
+        assert_eq!(ev.len(), 2);
+        assert_eq!(
+            (
+                ev[0]["kind"].as_str(),
+                ev[0]["action"].as_str(),
+                ev[0]["reason"].as_str()
+            ),
+            (Some("mcp"), Some("shaped"), Some("json"))
+        );
+        assert_eq!(ev[0]["tool"], "mcp__example__tool");
+        assert_eq!(
+            (ev[1]["action"].as_str(), ev[1]["reason"].as_str()),
+            (Some("pass"), Some("error"))
+        );
+        let log =
+            std::fs::read_to_string(paths::session_dir(&home, "m1").join("events.jsonl")).unwrap();
+        assert!(
+            !log.contains(CANARY) && !log.contains("Symbol"),
+            "no content in events"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn mcp_shadow_logs_but_delivers_raw() {
+        let (mut rt, home) = rt();
+        rt.cfg.shadow = vec!["mcp".into()];
+        let raw = big_mcp_json("x");
+        let ev = mcp_event(
+            "m2",
+            "mcp__example__tool",
+            json!([{ "type": "text", "text": raw }]),
+        );
+        assert_eq!(handle(&rt, &ev), json!({}));
+        let e = &events_of(&home, "m2")[0];
+        assert_eq!(e["action"], "shadow");
+        assert!(e["shadow_bytes"].as_u64().unwrap() < e["raw_bytes"].as_u64().unwrap());
+        assert!(!paths::session_dir(&home, "m2").join("artifacts").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
