@@ -44,20 +44,25 @@ A result is shaped only if **all** of these hold:
    object with a `content` array. Anything else passes through with a schema-drift warning.
 3. It is not an error: `isError: true` passes through, however large. (On 2.1.330 errors fire only
    `PostToolUseFailure`, which AAES does not handle; the guard is defence.)
-   It is not the host's cap notice (a short string with "exceeds maximum allowed tokens"): that
-   passes through as `host_truncated`.
+   It is not the host's cap notice (a string of at most 4 KB that starts `Error: result (` and
+   contains "exceeds maximum allowed tokens" and "Output has been saved to"): that passes through
+   as `host_truncated`.
 4. Every content block is a text block. Any image, audio, resource or unknown block makes the
    whole result pass through, as does text with NUL bytes.
 5. It is large: at least `mcp_threshold_tokens` (default 3000) estimated tokens.
 6. Shaping saves at least `mcp_min_saving` (30%), measured on the whole `tool_response`, so
    fields copied unchanged such as `structuredContent` count. Otherwise it passes through as
-   `no_gain`. Event byte counts are whole-response sizes too.
+   `no_gain`. Event byte counts, for shaped results and every pass-through reason, are
+   whole-response sizes too.
 7. The full original was stored under a new handle. If the store fails, nothing is cut.
 
 A string `tool_response` that is itself a serialized result (a JSON array of MCP content blocks,
 or a `CallToolResult` object) is unwrapped, shaped like the unwrapped result, and serialized back
-into a string. An `isError` inside it still passes through. A tool's own JSON array whose items have
-a `type` field outside the MCP block types is treated as ordinary JSON.
+into a string. An `isError` inside it still passes through. It counts as a serialized result only
+if every element is a known content block and, for an object, `content` is a non-empty block
+array and the object has no keys besides `content`, `isError`, `structuredContent` and `_meta`.
+Anything else, such as a tool's JSON array whose items have their own `type` field, or a tool's
+object that happens to have a `content` key, is treated as ordinary JSON.
 
 Multiple text blocks are joined with newlines and replaced by one block (the first block's other
 fields, such as `annotations`, are kept). The container type is kept: a string stays a string,
@@ -74,23 +79,27 @@ is stated with exact counts; the full original is one command away.
 
 - Arrays keep their first *N* items (`mcp_max_array_items`, 20), then a marker item
   `"[aaes] 130 more items, 150 in total"`.
-- Objects keep their first *K* keys (50), then a key `"[aaes] omitted": "12 more keys, 62 in total"`.
+- Objects keep their first *K* keys (50), then a key `"[aaes] omitted": "12 more keys, 62 in total"`
+  (with `_` appended until it is unique, if the tool's own object already has that key).
 - Strings keep their first *S* bytes (`mcp_max_string_bytes`, 600), cut on a UTF-8 boundary,
   then `"... [aaes] +1840 bytes"`.
 - Containers deeper than *D* levels (8) become `"[aaes] array of 40 items"` or
   `"[aaes] object with 6 keys: a, b, c, d, e, ..."`: an outline of what is below.
-- Numbers, booleans and null are never changed.
+- Numbers, booleans and null are never changed. serde_json would rewrite some numbers (`1.10` as
+  `1.1`, `1e2` as `100.0`, an integer past 64 bits as a float), so a result whose numbers do not
+  write back exactly gets the text treatment instead.
 - A string that holds at least half of the result's bytes (Markdown or code wrapped in JSON,
   common for code-graph servers) is not cut to the string limit. It gets the text treatment
   below, in place: its first lines plus a heading outline, with line numbers counted within that
   string. Its item and key stay even when they are past the array or key limits.
-- If the result is still above `mcp_target_tokens` (1500), all limits are halved, down to fixed
-  floors (3 items, 80 bytes, 8 keys, depth 3), and the pass is repeated, at most six times.
+- If the result is still above `mcp_target_tokens` (1500), the item, string and key limits are
+  halved and the depth limit drops by one, down to fixed floors (3 items, 80 bytes, 8 keys,
+  depth 3), and the pass is repeated, at most six times.
 - The result is compact JSON (valid, so the model can still reason about its structure), behind a
   one-line header that gives the original size, the final limits, the marker convention and the
   handle.
 
-**Text** (anything else):
+**Text** (anything else, and JSON whose numbers would not write back exactly):
 
 - The first lines verbatim, up to `mcp_text_head_bytes` (3600, about 1500 tokens). A single line
   longer than that shows its first bytes.

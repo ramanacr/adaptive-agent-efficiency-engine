@@ -1752,6 +1752,37 @@ mod tests {
     }
 
     #[test]
+    fn mcp_store_failure_passes_the_result_through() {
+        let (mut rt, home) = rt();
+        rt.cfg.mcp_shaping = crate::config::McpShaping::All;
+        // A file where the artifacts folder should be: saving the original fails.
+        let dir = paths::session_dir(&home, "m3");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("artifacts"), b"not a folder").unwrap();
+        let raw = big_mcp_json("x");
+        let ev = mcp_event(
+            "m3",
+            "mcp__example__tool",
+            json!([{ "type": "text", "text": raw }]),
+        );
+        assert_eq!(
+            handle(&rt, &ev),
+            json!({}),
+            "nothing cut without a stored original"
+        );
+        let e = &events_of(&home, "m3")[0];
+        assert_eq!(
+            (
+                e["kind"].as_str(),
+                e["action"].as_str(),
+                e["reason"].as_str()
+            ),
+            (Some("mcp"), Some("pass"), Some("store_failed"))
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn mcp_shadow_logs_but_delivers_raw() {
         let (mut rt, home) = rt();
         rt.cfg.shadow = vec!["mcp".into()];

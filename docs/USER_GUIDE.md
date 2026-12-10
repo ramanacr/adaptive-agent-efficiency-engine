@@ -85,7 +85,7 @@ Output of a search in one file has no paths (`12:text` lines, from the Grep tool
 
 ### 3.3 Everything else
 
-All other tool results pass through unchanged. AAES never changes tool input, and never changes Edit, Write or other tool results.
+All other tool results pass through unchanged, except large MCP results when you turn MCP shaping on (section 3.5). AAES never changes tool input, and never changes Edit, Write or other tool results.
 
 ### 3.4 Shadow mode
 
@@ -99,7 +99,7 @@ Shadow mode wins over `read_shaping`. The agent sees everything, so there are no
 
 ### 3.5 Large MCP results (prototype, off by default)
 
-The agent cannot pipe or range an MCP tool result, so a large one enters the context whole. With `"mcp_shaping": true` (or a list of servers, such as `["codegraph"]`), AAES shortens MCP results above `mcp_threshold_tokens`: JSON keeps its structure with arrays, objects and strings cut and each cut marked `[aaes]` with exact counts; text keeps its first lines plus the line numbers of the omitted Markdown headings. The full result is stored under a handle (`aaes show <handle>`). Errors, small results and non-text content (images, resources) pass through.
+The agent cannot pipe or range an MCP tool result, so a large one enters the context whole. With `"mcp_shaping": true` (or a list of servers, such as `["codegraph"]`; a server is the part of the tool name between `mcp__` and the next `__`, so a server provided by a plugin is named `plugin_<plugin>_<server>`, as in `["plugin_demo_codegraph"]`), AAES shortens MCP results above `mcp_threshold_tokens`: JSON keeps its structure with arrays, objects and strings cut and each cut marked `[aaes]` with exact counts; text keeps its first lines plus the line numbers of the omitted Markdown headings. The full result is stored under a handle (`aaes show <handle>`). Errors, small results and non-text content (images, resources) pass through.
 
 Claude Code itself saves MCP results above about 25k tokens to a file and shows the agent only a notice (AAES passes that through as `host_truncated`), so MCP shaping acts on results between `mcp_threshold_tokens` and that cap.
 

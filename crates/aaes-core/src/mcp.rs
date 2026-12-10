@@ -192,16 +192,20 @@ fn serialized_result(s: &str) -> Option<Value> {
     }
     let v: Value = serde_json::from_str(s).ok()?;
     const BLOCK_TYPES: &[&str] = &["text", "image", "audio", "resource", "resource_link"];
+    const WRAPPER_KEYS: &[&str] = &["content", "isError", "structuredContent", "_meta"];
     let is_block = |b: &Value| {
         b["type"].as_str().is_some_and(|t| BLOCK_TYPES.contains(&t))
             && (b["type"] != "text" || b["text"].is_string())
     };
     let ok = match &v {
         Value::Array(a) => !a.is_empty() && a.iter().all(is_block),
-        Value::Object(m) => m
-            .get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().all(is_block)),
+        // Only the wrapper's own fields: a tool's JSON that merely has a `content` key is data.
+        Value::Object(m) => {
+            m.keys().all(|k| WRAPPER_KEYS.contains(&k.as_str()))
+                && m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty() && a.iter().all(is_block))
+        }
         _ => false,
     };
     ok.then_some(v)
@@ -211,14 +215,28 @@ fn serialized_result(s: &str) -> Option<Value> {
 /// 2.1.330: a plain string of about 1.2 KB, in place of the result).
 const HOST_CAP_PHRASE: &str = "exceeds maximum allowed tokens";
 
-/// Whether `resp` is the host's cap notice rather than a tool result: a short plain string.
+/// Whether `resp` is the host's cap notice rather than a tool result: a short plain string with
+/// the notice's observed start and its two fixed phrases.
 fn is_host_cap_notice(resp: &Value) -> bool {
-    resp.as_str()
-        .is_some_and(|s| s.len() <= 4096 && s.contains(HOST_CAP_PHRASE))
+    resp.as_str().is_some_and(|s| {
+        s.len() <= 4096
+            && s.starts_with("Error: result (")
+            && s.contains(HOST_CAP_PHRASE)
+            && s.contains("Output has been saved to")
+    })
 }
 
-/// Shape an MCP `tool_response`, or say why it passes through (with its size in bytes).
+/// Shape an MCP `tool_response`, or say why it passes through, with the size in bytes of the
+/// whole `tool_response` (what the event log records).
 pub fn shape_response(
+    resp: &Value,
+    cfg: &ShapeConfig,
+    handle: &str,
+) -> Result<McpShape, (McpSkip, usize)> {
+    shape_inner(resp, cfg, handle).map_err(|(skip, _)| (skip, value_bytes(resp)))
+}
+
+fn shape_inner(
     resp: &Value,
     cfg: &ShapeConfig,
     handle: &str,
@@ -228,7 +246,7 @@ pub fn shape_response(
     }
     // A result serialized into a string: shape what it holds, return it serialized again.
     if let Some(inner) = resp.as_str().and_then(serialized_result) {
-        let mut shaped = shape_response(&inner, cfg, handle)?;
+        let mut shaped = shape_inner(&inner, cfg, handle)?;
         shaped.replacement = Value::String(shaped.replacement.to_string());
         shaped.orig_bytes = value_bytes(resp);
         shaped.new_bytes = value_bytes(&shaped.replacement);
@@ -305,7 +323,61 @@ fn parse_json(raw: &str) -> Option<Value> {
     }
     serde_json::from_str::<Value>(raw)
         .ok()
-        .filter(|v| v.is_object() || v.is_array())
+        .filter(|v| (v.is_object() || v.is_array()) && numbers_round_trip(raw, v))
+}
+
+/// Whether every number in `raw` is written back exactly as it was. serde_json parses numbers
+/// into `u64`/`i64`/`f64`, so `1.10`, `1e2` or an integer past 64 bits would come out changed
+/// (`1.1`, `100.0`, `1.2e23`) and unmarked; such a result is shaped as text instead.
+fn numbers_round_trip(raw: &str, v: &Value) -> bool {
+    let mut written = Vec::new();
+    collect_numbers(v, &mut written);
+    let mut literals = number_literals(raw);
+    if literals.len() != written.len() {
+        return false;
+    }
+    // Compared as multisets: object key order may differ between builds (`preserve_order`).
+    literals.sort_unstable();
+    written.sort_unstable();
+    literals == written
+}
+
+fn collect_numbers(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Array(a) => a.iter().for_each(|x| collect_numbers(x, out)),
+        Value::Object(m) => m.values().for_each(|x| collect_numbers(x, out)),
+        _ => {}
+    }
+}
+
+/// The number literals of a JSON text, outside strings, in order.
+fn number_literals(raw: &str) -> Vec<String> {
+    let b = raw.as_bytes();
+    let (mut out, mut i, mut in_str) = (Vec::new(), 0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            match c {
+                b'\\' => i += 1,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            i += 1;
+        } else if c == b'"' {
+            in_str = true;
+            i += 1;
+        } else if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && matches!(b[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                i += 1;
+            }
+            out.push(raw[start..i].to_owned());
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,8 +590,13 @@ fn prune(
             if m.len() > out.len() {
                 st.objects_capped += 1;
                 st.keys_omitted += m.len() - out.len();
+                // Never overwrite a tool's own key of the same name.
+                let mut note = format!("{MARK} omitted");
+                while m.contains_key(&note) || out.contains_key(&note) {
+                    note.push('_');
+                }
                 out.insert(
-                    format!("{MARK} omitted"),
+                    note,
                     json!(format!(
                         "{} more keys, {} in total",
                         m.len() - out.len(),
@@ -942,10 +1019,117 @@ mod tests {
             shape_response(&json!(notice), &low, H).unwrap_err().0,
             McpSkip::HostTruncated
         );
+        // Ordinary text quoting the phrase is not the notice.
+        let quote = format!(
+            "# Notes\nThe server said: result exceeds maximum allowed tokens.\n{}",
+            "more text\n".repeat(30)
+        );
+        assert_ne!(
+            shape_response(&json!(quote), &low, H).unwrap_err().0,
+            McpSkip::HostTruncated
+        );
         // The same words inside a large block result are tool content, not the notice.
         let mut raw = symbols(150);
         raw.push_str(notice);
         assert!(shape_response(&blocks(&raw), &cfg(), H).is_ok());
+    }
+
+    #[test]
+    fn numbers_that_would_change_make_the_result_text() {
+        // Integers past 64 bits, trailing zeros and exponents would be rewritten by serde_json.
+        for odd in ["123456789012345678901234", "1.10", "1e2", "-0"] {
+            let raw = format!(
+                "{{\"id\": {odd}, \"rows\": {}}}",
+                serde_json::to_string(
+                    &(0..1500)
+                        .map(|i| format!("row {i} padding"))
+                        .collect::<Vec<_>>()
+                )
+                .unwrap()
+            );
+            let s = shape_response(&blocks(&raw), &cfg(), H).unwrap();
+            assert_eq!(s.format, Format::Text, "{odd}");
+            assert!(
+                s.text.contains(&format!("\"id\": {odd}")),
+                "{odd} kept verbatim"
+            );
+        }
+        // Numbers that round-trip keep the JSON path; strings that look like numbers don't count.
+        let raw = format!(
+            "{{\"id\": 42, \"f\": 1.5, \"neg\": -7, \"s\": \"1e2 and -0\", \"rows\": {}}}",
+            serde_json::to_string(
+                &(0..1500)
+                    .map(|i| format!("row {i} padding"))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap()
+        );
+        let s = shape_response(&blocks(&raw), &cfg(), H).unwrap();
+        assert_eq!(s.format, Format::Json);
+        let v = body(&s.text);
+        assert_eq!(
+            (v["id"].clone(), v["f"].clone(), v["neg"].clone()),
+            (json!(42), json!(1.5), json!(-7))
+        );
+    }
+
+    #[test]
+    fn pass_through_sizes_are_whole_response_sizes() {
+        let resp = json!({
+            "content": [{ "type": "text", "text": "small" }],
+            "structuredContent": { "x": "y".repeat(100_000) }
+        });
+        let (skip, bytes) = shape_response(&resp, &cfg(), H).unwrap_err();
+        assert_eq!(skip, McpSkip::Small);
+        assert_eq!(bytes, resp.to_string().len());
+        // A serialized result reports the outer string's size.
+        let inner = json!([{ "type": "text", "text": "small" }]).to_string();
+        let (_, bytes) = shape_response(&json!(inner), &cfg(), H).unwrap_err();
+        assert_eq!(bytes, inner.len());
+    }
+
+    #[test]
+    fn tool_json_with_a_content_key_is_not_a_wrapper() {
+        let rows: Vec<Value> = (0..400)
+            .map(|i| json!({ "row": i, "name": format!("n{i}") }))
+            .collect();
+        // An empty `content` array next to data.
+        let data = json!({ "content": [], "rows": rows }).to_string();
+        let s = shape_response(&json!(data), &cfg(), H).unwrap();
+        assert_eq!(s.format, Format::Json);
+        assert!(s.raw.contains("\"rows\""), "the whole JSON is the result");
+        // Text blocks under `content`, but with a foreign key beside them.
+        let data =
+            json!({ "content": [{ "type": "text", "text": "hi" }], "rows": rows }).to_string();
+        let s = shape_response(&json!(data), &cfg(), H).unwrap();
+        assert!(s.raw.contains("\"rows\""));
+    }
+
+    #[test]
+    fn a_tools_own_omitted_key_is_not_overwritten() {
+        let mut m: Map<String, Value> = Map::new();
+        m.insert(format!("{MARK} omitted"), json!("ORIGINAL VALUE"));
+        for i in 0..300 {
+            m.insert(
+                format!("k{i:03}"),
+                json!(format!("value {i} with padding text")),
+            );
+        }
+        let raw = serde_json::to_string(&Value::Object(m)).unwrap();
+        let s = shape_response(&blocks(&raw), &cfg(), H).unwrap();
+        let v = body(&s.text);
+        let obj = v.as_object().unwrap();
+        if let Some(orig) = obj.get(&format!("{MARK} omitted")) {
+            assert_eq!(orig, "ORIGINAL VALUE");
+        }
+        let note = obj
+            .iter()
+            .find(|(k, _)| k.starts_with(&format!("{MARK} omitted_")))
+            .expect("note under a unique key");
+        assert!(
+            note.1.as_str().unwrap().ends_with("301 in total"),
+            "{note:?}"
+        );
     }
 
     #[test]
