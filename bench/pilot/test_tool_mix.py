@@ -46,6 +46,31 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(c("find . -name '*.py'"), "search")
         self.assertEqual(c("git status"), "other")
 
+    def test_test_build_only_at_command_position(self):
+        c = tool_mix.classify_bash
+        # Arguments and paths are not commands.
+        self.assertEqual(c("ls ~/.cargo/bin"), "other")
+        self.assertEqual(c("grep -rn make Makefile.am"), "search")
+        self.assertEqual(c("cat ~/.cargo/config.toml"), "file_read")
+        self.assertEqual(c("echo cargo"), "other")
+        # Commands after a separator, a subshell, a shell -c string or a prefix still count.
+        self.assertEqual(c("cd app && make -j4"), "test_build")
+        self.assertEqual(c("(cd crates/x; cargo build)"), "test_build")
+        self.assertEqual(c('bash -c "npm test"'), "test_build")
+        self.assertEqual(c("RUST_LOG=debug cargo test"), "test_build")
+        self.assertEqual(c("timeout 600 dotnet test"), "test_build")
+        self.assertEqual(c("git stash\ncargo test"), "test_build")
+
+    def test_heredoc_bodies_are_not_commands(self):
+        c = tool_mix.classify_bash
+        edit = "python - <<'E'\ns = open(p).read()\nmake = 1\ncat = 2\nE\n"
+        self.assertEqual(c(edit + "git diff --stat"), "other")
+        self.assertEqual(c(edit + "cargo test --test builder 2>&1 | tail -8"), "test_build")
+        self.assertEqual(c("cat <<-EOF > notes.txt\n\tcargo test\n\tEOF"), "file_read")
+        # An unterminated heredoc runs to the end; a here-string is not a heredoc.
+        self.assertEqual(c("python - <<EOF\ncargo build"), "other")
+        self.assertEqual(c('grep -c x <<< "a"\ncargo test'), "test_build")
+
     def test_filtered(self):
         f = tool_mix.is_filtered
         self.assertTrue(f("cargo test 2>&1 | tail -30"))
@@ -57,6 +82,24 @@ class ClassifyTest(unittest.TestCase):
         self.assertFalse(f("cargo test 2>&1"))
         self.assertFalse(f("pytest tests/ 2>/dev/null"))
         self.assertFalse(f("cargo build || echo failed"))
+
+    def test_filtered_ignores_quoted_text_and_heredocs(self):
+        f = tool_mix.is_filtered
+        self.assertFalse(f('python -m pytest -k "a > b"'))
+        self.assertFalse(f("cargo test -- 'x|tail'"))
+        self.assertFalse(f('npx jest -t "--quiet mode"'))
+        self.assertFalse(f("python - <<'EOF'\nimport unittest\nprint(1 > 0)\nEOF"))
+        # Real shell syntax next to quotes or on the heredoc line still counts.
+        self.assertTrue(f('pytest -k "a > b" | tail -5'))
+        self.assertTrue(f("python -m unittest <<EOF > out.txt\nx\nEOF"))
+
+    def test_filtered_after_heredoc_terminator(self):
+        # Edit a file with a heredoc script, then run the tests in the same Bash call.
+        f = tool_mix.is_filtered
+        edit = "python - <<'E'\ns = open(p).read().replace(a, b)\nprint(1 > 0)\nE\n"
+        self.assertTrue(f(edit + "cargo test --test builder help:: 2>&1 | tail -8"))
+        self.assertFalse(f(edit + "cargo test --test builder help:: 2>&1"))
+        self.assertTrue(f('cat <<"EOF" > a.txt\nx\nEOF\nnpm test --silent'))
 
 
 class CollectTest(unittest.TestCase):

@@ -36,25 +36,51 @@ BIG_BYTES = 10_240
 MAIN_TOOLS = ("Read", "Bash", "Grep", "Glob", "Edit", "Write")
 ALL = "(all)"
 
+# A segment starts the command or follows `&&`, `||`, `;`, a newline, an opening `(` or
+# `bash -c "`, optionally after `VAR=value` assignments and `time`, `timeout N` or `env`.
+# A command after a single `|` is a filter on someone else's output, not a command of its
+# own; a word elsewhere is an argument or a path (`grep make`, `~/.cargo/bin`).
+_SEG = (r"(?:^|&&|\|\||;|\n|\(|\b(?:ba)?sh\s+-c\s+[\"'])\s*"
+        r"(?:\w+=\S*\s+|(?:time|env|timeout\s+\S+)\s+)*")
 TEST_BUILD = re.compile(
-    r"\b(?:cargo|dotnet|pytest|make|go\s+test|npm\s+(?:test|install|i|ci|run\s+test)\b"
+    _SEG + r"(?:cargo|dotnet|pytest|make|go\s+test|npm\s+(?:test|install|i|ci|run\s+test)"
     r"|npx\s+(?:mocha|jest)|python3?\s+-m\s+(?:pytest|unittest))\b"
 )
-# A segment starts the command or follows `&&`, `||` or `;`. A command after a single `|`
-# is a filter on someone else's output, not a read of its own.
-_SEG = r"(?:^|&&|\|\||;)\s*"
 FILE_READ = re.compile(_SEG + r"(?:cat|head|tail|sed\s+-n)\b")
-SEARCH = re.compile(r"(?:^|&&|\|\||;|\|)\s*(?:grep|egrep|rg|find)\b")
+SEARCH = re.compile(r"(?:^|&&|\|\||;|\n|\(|\|)\s*(?:grep|egrep|rg|find)\b")
 
 PIPE_FILTER = re.compile(r"(?<!\|)\|(?!\|)\s*(?:tail|head|grep|egrep|rg)\b")
 QUIET = re.compile(r"(?:^|\s)(?:-q+|--quiet|--silent|--reporter[\s=]+dot)(?=\s|$)")
 FD_DUP = re.compile(r"\d*>&\d+")
 # Redirect of stdout (or of both streams, `&>`) to a file. `2>file` keeps stdout flowing.
 STDOUT_REDIRECT = re.compile(r"(?:^|[^\d>&])(?:1|&)?>>?\s*[^\s&>|]")
+QUOTED = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'")
+# A heredoc body: from the line after `<<WORD` (quoted or not, `<<-` too, not a `<<<`
+# here-string) up to and including the terminator line. Commands after the terminator are
+# kept. An unterminated heredoc runs to the end of the command.
+HEREDOC_BODY = re.compile(
+    r"((?<!<)<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n.*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|\Z)", re.S
+)
+
+
+def strip_heredocs(cmd: str) -> str:
+    """The command without heredoc bodies: a script fed to `python - <<'EOF'` is data,
+    not shell, whatever its lines start with."""
+    return HEREDOC_BODY.sub(r"\1", cmd)
+
+
+def shell_syntax(cmd: str) -> str:
+    """The command with heredoc bodies dropped and quoted strings emptied, so a `>` or `|`
+    inside `python -c "..."` or a heredoc is not read as shell syntax."""
+    return QUOTED.sub("''", strip_heredocs(cmd))
 
 
 def classify_bash(cmd: str) -> str:
-    """Return `test_build`, `file_read`, `search` or `other` for one Bash command."""
+    """Return `test_build`, `file_read`, `search` or `other` for one Bash command.
+
+    Heredoc bodies are dropped first. Quoted text is kept: `bash -c "npm test"` runs a test.
+    """
+    cmd = strip_heredocs(cmd)
     if TEST_BUILD.search(cmd):
         return "test_build"
     if FILE_READ.search(cmd):
@@ -67,6 +93,7 @@ def classify_bash(cmd: str) -> str:
 def is_filtered(cmd: str) -> bool:
     """True when the command limits its own output: a pipe into a filter, a stdout
     redirect to a file, or a quiet flag."""
+    cmd = shell_syntax(cmd)
     if PIPE_FILTER.search(cmd) or QUIET.search(cmd):
         return True
     return bool(STDOUT_REDIRECT.search(FD_DUP.sub(" ", cmd)))
