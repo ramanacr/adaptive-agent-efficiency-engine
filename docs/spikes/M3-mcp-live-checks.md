@@ -372,17 +372,17 @@ Fill in and commit this table, with the version, to this file. Add the summary t
 
 | Check | Claude Code version | Result | Evidence (run ids) | Code or doc change |
 |---|---|---|---|---|
-| L1 replacement (main / sub-agent; which key) | | | | |
-| L2 payload shape | | | | |
-| L3 container type | | | | |
-| L4 host cap / persistence | | | | |
-| L5 errors | | | | |
-| L6 A recovery (correct, follow-ups, cost on/off) | | | | |
-| L6 B real work (shadow saving; net with follow-ups) | | | | |
-| L7 structuredContent | | | | |
-| L8 latency p50/p90 (no hook / command / HTTP) | | | | |
-| L9 transcript record | | | | |
+| L1 replacement (main / sub-agent; which key) | 2.1.330 | **Pass.** `updatedMCPToolOutput` and `updatedToolOutput` each replace the MCP result on their own, in the main thread and in a sub-agent (6 of 6 runs; the model returned `AAES-MCP-MCP-7731`, `-TOOL-` and `-BOTH-`). AAES's own header reaches the model in both contexts for `big_text`. For `big_json` at the default cap the host replaces the result before the hook (see L4), so AAES passes it as `small`. | L1-key-*-main/sub, L1x-aaes-text-*, R-aaes-text-* | Either key works; keep one (suggest `updatedMCPToolOutput`, the MCP-specific key) and update ADR-002's hook table. |
+| L2 payload shape | 2.1.330 | Text results arrive as an array of `{type, text}` blocks (`big_text` 1 block; `image` 3 blocks, text first). A result over the host cap arrives as a plain string (the ~1.2 KB "exceeds maximum allowed tokens" notice). `structured` arrives as a **string** holding the serialized `structuredContent`; the `content` side is absent. Errors do not arrive on `PostToolUse` (L5). All shapes are among those `result_text` accepts. | L2-*, observe.probe.jsonl | Replace synthetic `mcp_*` contract cases with these shapes (`observed: 2.1.330`); add the string-notice and structuredContent-string cases; add the MCP row to `docs/COMPATIBILITY.md`. |
+| L3 container type | 2.1.330 | **The bare string is applied**, main and sub-agent: the model saw `AAES-MCP-BOTH-7731`. Claude Code does not validate the container type for MCP output. | L3-as-string-main/sub | Keep the prototype's rule (keep the container type) as hygiene; note in the design that it is not enforced by the host. |
+| L4 host cap / persistence | 2.1.330 | **The host caps and persists.** `big_json` (65,945 chars, ~27k tokens) and `huge` (154,025 chars) are saved to a file under the project's transcript folder; both the hook and the model get only a ~1.2 KB "exceeds maximum allowed tokens ... saved to" string. The model then reads the file with `Read` or `Grep` and answers correctly. `big_text` (39,537 chars, ~16k tokens) is under the cap and arrives whole. With `MAX_MCP_OUTPUT_TOKENS=100000` the hook gets `big_json` whole and AAES shapes it to 3.4 KB. | L4-*, L2-big_json, R-aaes-json-cap100k | MCP shaping only acts between AAES's threshold and the host cap (~25k tokens). Above the cap the existing `Read`/`Grep` shaping meets the persisted file instead. Add an explicit `host_truncated` pass-through for the notice string (today it passes only because it is `small`), with a contract case. |
+| L5 errors | 2.1.330 | `isError` results and JSON-RPC errors fire **`PostToolUseFailure` only** (`tool_response` null in the payload); `PostToolUse` never sees them, and the model gets the full error (10 KB for `fail_flag`). The transcript `tool_result` has `is_error`. | L5-*, R-aaes-fail | None needed; keep the `isError` guard as defence. |
+| L6 A recovery (correct, follow-ups, cost on/off) | 2.1.330 | No wrong answers. **Text (`big_text`):** 3/3 correct in both arms; every "on" run made one `aaes show <h> --lines 597-618` follow-up, no repeated MCP call; mean cost $0.00343 on against $0.00523 off (-34%), with one more turn. **JSON (`big_json`):** identical arms, because the host cap replaces the result before AAES (mean $0.00318 both). Head question (`Symbol0`): correct, also through the host-capped path. 3 reps per arm, Haiku 5.5. | L6-*-1..3, L6-on-head | `read_transcript.py` misses `aaes show` when called by full quoted path (`"...aaes.exe" show`); widen its pattern. |
+| L6 B real work (shadow saving; net with follow-ups) | | Not run (needs the owner's approval to change the normal install). | | |
+| L7 structuredContent | 2.1.330 | Not run as a separate check. Seen in passing (L2): for a result with both, the model receives only the serialized `structuredContent` (`STRUCT-SIDE-2718`), not `content` (`CONTENT-SIDE-3141`). | L2-structured | Shape the structured side, since it is what the model sees; recheck with L7 proper. |
+| L8 latency p50/p90 (no hook / command / HTTP) | | Not run. | | |
+| L9 transcript record | 2.1.330 | Seen in passing: the transcript's `toolUseResult` holds the **replacement** (`[aaes]`, `aaes show h_`), not the original (L1x-aaes-text-main, L6-on-text). | L1x-aaes-text-main, L6-on-text-* | Post-shaping sizes must come from AAES's own events; `replay` works only on history from before shaping was on. |
 
-Total cost of the run: USD ____.
+Total cost of the run: USD 0.157 (41 Haiku 5.5 runs, 2026-12-10, Windows 11, `claude --version` 2.1.330 throughout). Checks L1 to L5 ran on fd3ad78, the AAES re-checks and L6 A on ac14a31.
 
 Order of work: L1 first, because if it fails nothing else matters. Then L2–L5 and L7 in any order, since they all use the `observe` settings, then L8 and L9. L6 A can run as soon as L1 passes. L6 B runs last, over days, on your normal install.
